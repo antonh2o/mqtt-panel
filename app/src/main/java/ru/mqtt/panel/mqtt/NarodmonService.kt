@@ -52,6 +52,10 @@ class NarodmonService : Service() {
         /** Импорт/восстановление конфига: перечитать подключение и панели —
          *  сервис работал бы со старым ключом, логином и порогом предупреждения */
         const val ACTION_CONFIG_CHANGED = "ru.mqtt.panel.NM_CONFIG_CHANGED"
+        /** Пауза минутного опроса на время пакета истории (лимит платформы
+         *  3 запроса/мин: история занимает слоты, опрос ждёт) */
+        const val ACTION_PAUSE_POLL = "ru.mqtt.panel.NM_PAUSE_POLL"
+        const val EXTRA_PAUSE_MS = "pause_ms"
         const val EXTRA_CONNECTION = "connection"
         const val EXTRA_PANELS = "panels"
         /** Список ID датчиков, помеченных звёздочкой на платформе (fav=1) */
@@ -106,6 +110,8 @@ class NarodmonService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val polling = AtomicBoolean(false)
     private var backoff = 1
+    /** до какого момента опрос приостановлен пакетом истории */
+    @Volatile private var pollPausedUntil = 0L
 
     // --- предупреждение «данные не приходят» ---
     /** id датчика -> время последнего СВЕЖЕГО показания (мс, время платформы).
@@ -119,8 +125,14 @@ class NarodmonService : Service() {
 
     private val pollLoop = object : Runnable {
         override fun run() {
-            // значения опрашиваются всегда: пауза на время пакета истории
-            // (0.2.78–0.2.80) замораживала карточки на 5–15 минут — см. FIXPLAN
+            // значения опрашиваются всегда, кроме короткой паузы на пакет
+            // истории (15 с, а не 5–15 минут как в 0.2.78–0.2.80): пакету
+            // нужны слоты лимита платформы, иначе линии приходят по одной
+            val pauseLeft = pollPausedUntil - System.currentTimeMillis()
+            if (pauseLeft > 0) {
+                handler.postDelayed(this, pauseLeft + 500L)
+                return
+            }
             pollOnce()
             handler.postDelayed(this, 60_000L * backoff)
         }
@@ -183,6 +195,14 @@ class NarodmonService : Service() {
                 val list = intent.getSerializableExtra(EXTRA_PANELS) as? ArrayList<Panel> ?: ArrayList()
                 panels.clear()
                 panels.addAll(list)
+            }
+            ACTION_PAUSE_POLL -> {
+                val ms = intent.getLongExtra(EXTRA_PAUSE_MS, 0L)
+                if (ms > 0) {
+                    pollPausedUntil = maxOf(pollPausedUntil, System.currentTimeMillis() + ms)
+                    handler.removeCallbacks(pollLoop)
+                    handler.postDelayed(pollLoop, ms + 500L)
+                }
             }
             ACTION_CONFIG_CHANGED -> {
                 // перечитать аккаунт и панели из свежего конфига (процессный кэш
@@ -624,6 +644,15 @@ fun Context.startNarodmon(connection: MqttConnection, panels: List<Panel>) {
         putExtra(NarodmonService.EXTRA_PANELS, ArrayList(panels))
     }
     startForegroundService(intent)
+}
+
+/** Приостановить минутный опрос на время пакета истории (лимит платформы) */
+fun Context.pauseNarodmonPolling(pauseMs: Long) {
+    val intent = Intent(this, NarodmonService::class.java).apply {
+        action = NarodmonService.ACTION_PAUSE_POLL
+        putExtra(NarodmonService.EXTRA_PAUSE_MS, pauseMs)
+    }
+    startService(intent)
 }
 
 fun Context.stopNarodmon() {

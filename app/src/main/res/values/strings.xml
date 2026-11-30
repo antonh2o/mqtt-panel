@@ -127,8 +127,9 @@
     <!-- Предупреждение «данные не приходят» для Народного Мониторинга: по датчикам, которые обновлялись и замолчали -->
     <string name="nm_no_data_text">%1$s: показания не обновляются уже %3$s, датчиков: %2$d — %4$s</string>
     <string name="nm_no_data_short">%1$s: показания не обновляются уже %3$s, датчиков: %2$d</string>
-    <string name="stale_default_hint">По умолчанию: 5 мин, для Народмона — 10 мин</string>
-    <string name="field_stale_warn_min">Предупреждать, если данных нет дольше, мин (0 — не предупреждать)</string>
+    <string name="stale_default_hint">Пусто — 5 мин (Народмон: 10 мин)</string>
+    <string name="stale_warn_title">Предупреждать, если данные не приходят</string>
+    <string name="field_stale_warn_min">Дольше, мин</string>
     <string name="state_checking">проверка…</string>
     <string name="state_unreachable">не отвечает</string>
     <string name="state_online">на связи</string>

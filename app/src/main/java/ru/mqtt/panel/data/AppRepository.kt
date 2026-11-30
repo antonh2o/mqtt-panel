@@ -38,20 +38,51 @@ class AppRepository(private val context: Context) {
         val fromMain = parse(main)
         val parsedCids = fromMain?.connections?.map { it.clientId }
         val config = (fromMain ?: parse(backup) ?: AppConfig()).fixIds()
-        cache = config
+        // 0.2.91 включал предупреждение по умолчанию: у подключений, где порог
+        // так и остался дефолтным, снимаем его — теперь предупреждение
+        // включается галкой. Нестандартные пороги пользователя не трогаем.
+        val migrated = migrateDefaultStaleWarn(config)
+        cache = migrated
         if (fromMain == null) {
             Log.w(TAG, "config.json повреждён/отсутствует — восстановлен из $BACKUP_NAME")
-            save(config)
+            save(migrated)
         } else {
             // при загрузке могли сгенерироваться новые ClientID (пустые поля) —
             // сразу сохраняем, чтобы CID был стабильным и между запусками
             if (parsedCids != null &&
-                parsedCids != config.connections.map { it.clientId }) {
-                save(config)
+                parsedCids != migrated.connections.map { it.clientId }) {
+                save(migrated)
             }
             refreshBackup(main, backup)
         }
-        config
+        migrated
+    }
+
+
+    /**
+     * Разовая миграция 0.2.91 → 0.2.92: тогда предупреждение о простое было
+     * включено по умолчанию, и у нетронутых подключений в конфиге лежит
+     * дефолтный порог (5 мин / 10 мин для Народмона). Теперь по умолчанию
+     * выключено — снимаем такие значения один раз; явные нестандартные
+     * пороги (например 15) остаются.
+     */
+    private fun migrateDefaultStaleWarn(config: AppConfig): AppConfig {
+        val prefs = context.getSharedPreferences("config_migrations", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("stale_warn_off", false)) return config
+        prefs.edit().putBoolean("stale_warn_off", true).apply()
+        var changed = false
+        val fixed = config.connections.map { c ->
+            val def = NoDataWatch.defaultMinutes(c.narodmon)
+            if ((c.staleWarnMin ?: 0) == def) {
+                changed = true
+                c.copy(staleWarnMin = 0)
+            } else c
+        }
+        if (!changed) return config
+        Log.i(TAG, "Миграция: предупреждение о простое данных выключено (было по умолчанию)")
+        val migrated = AppConfig(fixed, config.panels)
+        save(migrated)
+        return migrated
     }
 
     /** null — если файл отсутствует, битый или содержит JSON без массивов */
@@ -102,10 +133,9 @@ class AppRepository(private val context: Context) {
                 apiKey = it.apiKey ?: "",
                 demo = it.demo ?: false,
                 topicPrefix = it.topicPrefix ?: "",
-                // конфиги до 0.2.91 порог не знают: 5 минут (Народмон — 10),
-                // отрицательные — как 0
-                staleWarnMin = (it.staleWarnMin ?: NoDataWatch.defaultMinutes(it.narodmon))
-                    .coerceAtLeast(0),
+                // предупреждение по умолчанию ВЫКЛЮЧЕНО (включается галкой):
+                // конфиги без поля и отрицательные значения — 0
+                staleWarnMin = (it.staleWarnMin ?: 0).coerceAtLeast(0),
                 // конфиги до 0.2.71 поля не знают: Gson оставит null → включено
                 enabled = it.enabled ?: true
             ).copy(id = ++cid)

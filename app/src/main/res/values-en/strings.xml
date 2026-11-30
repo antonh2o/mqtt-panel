@@ -125,8 +125,9 @@
     <!-- Народный Мониторинг no-data warning: sensors that used to update and went silent -->
     <string name="nm_no_data_text">%1$s: readings stopped updating %3$s ago, sensors: %2$d — %4$s</string>
     <string name="nm_no_data_short">%1$s: readings stopped updating %3$s ago, sensors: %2$d</string>
-    <string name="stale_default_hint">Default: 5 min, 10 min for Narodmon</string>
-    <string name="field_stale_warn_min">Warn if no data for longer than, min (0 — never)</string>
+    <string name="stale_default_hint">Empty — 5 min (Narodmon: 10 min)</string>
+    <string name="stale_warn_title">Warn if data stops coming</string>
+    <string name="field_stale_warn_min">Longer than, min</string>
     <string name="state_checking">checking…</string>
     <string name="state_unreachable">no answer</string>
     <string name="state_online">online</string>

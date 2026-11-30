@@ -347,6 +347,19 @@ class ConnectionListFragment : Fragment() {
             }
         }
 
+        // галка предупреждения показывает/скрывает поле порога
+        root.findViewById<android.widget.CheckBox>(R.id.cb_stale_warn)
+            .setOnCheckedChangeListener { _, checked ->
+                root.findViewById<View>(R.id.layout_stale_min).visibility =
+                    if (checked) View.VISIBLE else View.GONE
+                if (checked) {
+                    val et = root.findViewById<EditText>(R.id.et_stale_min)
+                    if (et.text.isNullOrBlank()) et.setText(
+                        ru.mqtt.panel.data.NoDataWatch.defaultMinutes(cbNarodmon.isChecked).toString()
+                    )
+                }
+            }
+
         if (conn != null) {
             root.findViewById<EditText>(R.id.et_name).setText(conn.name)
             etHost.setText(conn.host)
@@ -356,9 +369,14 @@ class ConnectionListFragment : Fragment() {
             root.findViewById<EditText>(R.id.et_keepalive).setText(conn.keepAlive.toString())
             root.findViewById<EditText>(R.id.et_client_id).setText(conn.clientId)
             root.findViewById<EditText>(R.id.et_topic_prefix).setText(conn.topicPrefix)
-            root.findViewById<EditText>(R.id.et_stale_min)
-                .setText((conn.staleWarnMin
-                    ?: ru.mqtt.panel.data.NoDataWatch.defaultMinutes(conn.narodmon)).toString())
+            val staleOn = (conn.staleWarnMin ?: 0) > 0
+            root.findViewById<android.widget.CheckBox>(R.id.cb_stale_warn).isChecked = staleOn
+            root.findViewById<EditText>(R.id.et_stale_min).setText(
+                if (staleOn) conn.staleWarnMin.toString()
+                else ru.mqtt.panel.data.NoDataWatch.defaultMinutes(conn.narodmon).toString()
+            )
+            root.findViewById<View>(R.id.layout_stale_min).visibility =
+                if (staleOn) View.VISIBLE else View.GONE
             cbNarodmon.isChecked = conn.narodmon
             root.findViewById<EditText>(R.id.et_api_key).setText(conn.apiKey)
             cbNmHttp.isChecked = NarodmonApi.allowInsecureHttp(requireContext())
@@ -379,8 +397,10 @@ class ConnectionListFragment : Fragment() {
             root.findViewById<EditText>(R.id.et_port).setText("1883")
             root.findViewById<EditText>(R.id.et_keepalive).setText("60")
             root.findViewById<EditText>(R.id.et_client_id).setText("")
-            // порог пуст: по умолчанию 5 мин, для Народмона — 10 (подставится при сохранении)
+            // предупреждение по умолчанию выключено; поле показывает дефолт
+            root.findViewById<android.widget.CheckBox>(R.id.cb_stale_warn).isChecked = false
             root.findViewById<EditText>(R.id.et_stale_min).setText("")
+            root.findViewById<View>(R.id.layout_stale_min).visibility = View.GONE
             root.findViewById<CheckBox>(R.id.cb_clean).isChecked = true
         }
 
@@ -421,10 +441,13 @@ class ConnectionListFragment : Fragment() {
                     clientId = root.findViewById<EditText>(R.id.et_client_id).text.toString().trim(),
                     topicPrefix = if (isNarodmon) "" else
                         root.findViewById<EditText>(R.id.et_topic_prefix).text.toString().trim().trimEnd('/'),
-                    // пустое поле = порог по умолчанию (5 мин, для Народмона 10); 0 выключает
-                    staleWarnMin = root.findViewById<EditText>(R.id.et_stale_min).text.toString().trim()
-                        .toIntOrNull()?.coerceAtLeast(0)
-                        ?: ru.mqtt.panel.data.NoDataWatch.defaultMinutes(isNarodmon),
+                    // предупреждение включается галкой: снята — 0 (выключено);
+                    // пустое поле при включённой галке = порог по умолчанию (5/10 мин)
+                    staleWarnMin = if (root.findViewById<android.widget.CheckBox>(R.id.cb_stale_warn).isChecked) {
+                        (root.findViewById<EditText>(R.id.et_stale_min).text.toString().trim()
+                            .toIntOrNull()?.takeIf { it > 0 }
+                            ?: ru.mqtt.panel.data.NoDataWatch.defaultMinutes(isNarodmon))
+                    } else 0,
                     narodmon = isNarodmon,
                     apiKey = apiKey,
                     ghUrl = if (ghOn) etGhUrl.text.toString().trim().trimEnd('/') else null,

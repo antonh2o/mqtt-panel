@@ -48,6 +48,8 @@ import ru.mqtt.panel.mqtt.stopMqttConnection
 import ru.mqtt.panel.mqtt.stopMqtt
 import ru.mqtt.panel.mqtt.stopMqttScan
 import ru.mqtt.panel.mqtt.stopNarodmon
+import ru.mqtt.panel.mqtt.pauseNarodmonPolling
+import ru.mqtt.panel.data.NarodmonBatchPacer
 import ru.mqtt.panel.mqtt.syncMqttPanels
 import ru.mqtt.panel.mqtt.syncNarodmonPanels
 import ru.mqtt.panel.ui.applyBottomInset
@@ -1205,8 +1207,24 @@ class DashboardActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 delay(3_000)      // не стартовать в один такт с опросом значений/логином
-                var pauseMs = 0L  // первый запрос — сразу после начальной паузы
+                // Пакет истории занимает слоты лимита платформы (3 запроса/мин):
+                // на это время минутный опрос уступает их — иначе линии графика
+                // приходили бы по одной с шагом в минуту
+                pauseNarodmonPolling(if (units.size > NarodmonBatchPacer.LIMIT) 15_000L else 8_000L)
+                val sent = mutableListOf<Long>()
                 var loadedNow = false // хоть один реальный успех в этом проходе
+
+                /** Дождаться свободного слота лимита платформы и записать запрос */
+                suspend fun awaitSlot() {
+                    while (true) {
+                        val now = System.currentTimeMillis()
+                        NarodmonBatchPacer.trim(sent, now)
+                        val wait = NarodmonBatchPacer.delayFor(sent, now)
+                        if (wait <= 0L) break
+                        delay(wait)
+                    }
+                    sent += System.currentTimeMillis()
+                }
 
                 suspend fun fetchUnit(unit: NmHistoryUnit): Boolean {
                     val period = unit.panel.historyPeriod ?: "day"
@@ -1214,17 +1232,11 @@ class DashboardActivity : AppCompatActivity() {
                     val fresh = System.currentTimeMillis() - (rt?.fetchedAt ?: 0L) < 30 * 60_000L
                     if (fresh && rt?.history?.isNotEmpty() == true && rt?.period == period) return true
 
-                    if (pauseMs > 0) delay(pauseMs)
+                    awaitSlot()
                     val points = runCatching {
                         NarodmonApi.sensorsHistory(applicationContext, connection.apiKey, unit.sensorId, period)
                     }.getOrElse { emptyList() }
-                    if (points.isEmpty()) {
-                        // пусто или отказ (лимит) — плавно увеличиваем паузу
-                        // (30 → 60 → 120 с), успех возвращает к 30 с
-                        pauseMs = minOf(maxOf(pauseMs, 30_000L) * 2, 120_000L)
-                        return false
-                    }
-                    pauseMs = 30_000L
+                    if (points.isEmpty()) return false
                     loadedNow = true
 
                     val step = points.map { ChartView.TimePoint(it.t, it.v) }
@@ -1273,7 +1285,7 @@ class DashboardActivity : AppCompatActivity() {
                     failed += unit
                 }
                 // Что-то загрузилось, а что-то нет — не глобальный лимит:
-                // один повтор по пустым (пауза своя, нарастает дальше)
+                // один повтор по пустым (слоты ждёт пейсер)
                 if (loadedNow && failed.isNotEmpty()) {
                     for (unit in failed) fetchUnit(unit)
                 }
@@ -1421,11 +1433,22 @@ class DashboardActivity : AppCompatActivity() {
             .mapNotNull { (i, id) -> id?.let { i to it } }
         if (units.isEmpty()) return
         lifecycleScope.launch {
+            // пакет идёт сразу: линии появляются вместе, а не по одной раз в 30 с.
+            // Минутный опрос на это время уступает слоты лимита платформы
+            pauseNarodmonPolling(if (units.size > NarodmonBatchPacer.LIMIT) 15_000L else 8_000L)
+            val sent = mutableListOf<Long>()
             var firstError: String? = null
             var replaced = false
-            for ((n, pair) in units.withIndex()) {
-                val (seriesIndex, sensorId) = pair
-                if (n > 0) delay(30_000L)
+
+            suspend fun fetch(seriesIndex: Int, sensorId: Int): Boolean {
+                while (true) {
+                    val now = System.currentTimeMillis()
+                    NarodmonBatchPacer.trim(sent, now)
+                    val wait = NarodmonBatchPacer.delayFor(sent, now)
+                    if (wait <= 0L) break
+                    delay(wait)
+                }
+                sent += System.currentTimeMillis()
                 val result = runCatching {
                     NarodmonApi.sensorsHistory(applicationContext, connection.apiKey, sensorId, period)
                 }
@@ -1434,7 +1457,7 @@ class DashboardActivity : AppCompatActivity() {
                     if (firstError == null) {
                         firstError = result.exceptionOrNull()?.message?.take(160)
                     }
-                    continue
+                    return false
                 }
                 val step = points.map { ChartView.TimePoint(it.t, it.v) }
                 withContext(Dispatchers.Main) {
@@ -1454,6 +1477,13 @@ class DashboardActivity : AppCompatActivity() {
                     period = period
                 )
                 repository.saveRuntimeValues(connectionId, all)
+                return true
+            }
+
+            val failed = units.filterNot { (i, id) -> fetch(i, id) }
+            // часть линий не пришла (сбой/лимит) — один повтор, слоты ждёт пейсер
+            if (replaced && failed.isNotEmpty()) {
+                failed.forEach { (i, id) -> fetch(i, id) }
             }
             if (!replaced) {
                 Toast.makeText(this@DashboardActivity,

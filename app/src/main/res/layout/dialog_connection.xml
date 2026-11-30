@@ -228,13 +228,23 @@
 
         </LinearLayout>
 
-        <!-- Предупреждение «данные не приходят»: общее для MQTT и Народмона, поэтому
-             вне layout_mqtt. По умолчанию: MQTT 5 мин, Народмон 10 мин; 0 — не предупреждать -->
-        <com.google.android.material.textfield.TextInputLayout
+        <!-- Предупреждение «данные не приходят»: общее для MQTT и Народмона,
+             поэтому вне layout_mqtt. По умолчанию ВЫКЛЮЧЕНО — включается галкой;
+             поле порога показывается только при включённой галке -->
+        <com.google.android.material.checkbox.MaterialCheckBox
+            android:id="@+id/cb_stale_warn"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
+            android:text="@string/stale_warn_title" />
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/layout_stale_min"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
             android:hint="@string/field_stale_warn_min"
+            android:visibility="gone"
             app:helperText="@string/stale_default_hint">
 
             <com.google.android.material.textfield.TextInputEditText
