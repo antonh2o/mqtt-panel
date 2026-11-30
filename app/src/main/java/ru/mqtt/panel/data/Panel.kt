@@ -96,3 +96,15 @@ data class Panel(
     // последнее значение
     var lastValue: String = ""
 ) : Serializable
+
+/**
+ * Датчики Народного Мониторинга панели: у одиночной id лежит в topicSubscribe,
+ * у мультиграфика — в topic каждой серии (id строкой, label — имя датчика).
+ * Нечисловые темы пропускаются.
+ */
+fun Panel.narodmonSensorIds(): List<Int> =
+    if (type == WidgetType.MULTI_CHART) {
+        series.mapNotNull { it.topic.trim().toIntOrNull() }
+    } else {
+        listOfNotNull(topicSubscribe.trim().toIntOrNull())
+    }

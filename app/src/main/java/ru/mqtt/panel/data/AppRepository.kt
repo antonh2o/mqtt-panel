@@ -102,6 +102,10 @@ class AppRepository(private val context: Context) {
                 apiKey = it.apiKey ?: "",
                 demo = it.demo ?: false,
                 topicPrefix = it.topicPrefix ?: "",
+                // конфиги до 0.2.91 порог не знают: 5 минут (Народмон — 10),
+                // отрицательные — как 0
+                staleWarnMin = (it.staleWarnMin ?: NoDataWatch.defaultMinutes(it.narodmon))
+                    .coerceAtLeast(0),
                 // конфиги до 0.2.71 поля не знают: Gson оставит null → включено
                 enabled = it.enabled ?: true
             ).copy(id = ++cid)

@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.TaskStackBuilder
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
@@ -21,6 +22,7 @@ import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
 import ru.mqtt.panel.R
 import ru.mqtt.panel.data.ImportLog
 import ru.mqtt.panel.data.MqttConnection
+import ru.mqtt.panel.data.NoDataWatch
 import ru.mqtt.panel.data.Panel
 import ru.mqtt.panel.data.TopicRegistry
 import ru.mqtt.panel.data.WidgetType
@@ -46,6 +48,17 @@ class MqttService : Service() {
         private const val TAG = "MqttService"
         const val CHANNEL_ID = "mqtt_service"
         const val NOTIFICATION_ID = 1
+
+        /** Канал предупреждения «данные не приходят». Отдельный от постоянного
+         *  уведомления сервиса: громкий, не связан с фоновым и закрывается
+         *  смахиванием */
+        const val CHANNEL_NO_DATA = "mqtt_no_data"
+        private const val NO_DATA_NOTIFY_ID_BASE = 2000
+
+        /** Статусы предупреждения в BROADCAST_STATUS (EXTRA_STATUS) */
+        const val STATUS_NO_DATA = "no_data:"
+        const val STATUS_NO_DATA_TICK = "no_data_tick"
+        const val STATUS_NO_DATA_OFF = "no_data_off"
 
         const val ACTION_CONNECT = "ru.mqtt.panel.CONNECT"
         const val ACTION_DISCONNECT = "ru.mqtt.panel.DISCONNECT"
@@ -100,6 +113,13 @@ class MqttService : Service() {
         @Volatile
         private var connectedAtMap: Map<Long, Long> = emptyMap()
 
+        /** Подключения с активным предупреждением «данные не приходят»:
+         *  connId -> с какого момента данных нет. Читают экраны — жёлтый
+         *  статус на карточке подключения */
+        @Volatile
+        var noDataSince: Map<Long, Long> = emptyMap()
+            private set
+
         /**
          * Последние сообщения каждого подключения (connId -> topic -> value/time).
          * Подписка сервиса живёт с момента connectService, а приёмник дашборда
@@ -140,14 +160,23 @@ class MqttService : Service() {
 
     /** Один параллельный клиент: подключение + его панели и подписки */
     private class Entry(
-        val conn: MqttConnection,
+        // var: живой клиент не переподключается при правке настроек, но берёт
+        // актуальный объект (имя в уведомлениях, порог «данные не приходят»)
+        var conn: MqttConnection,
         val panels: CopyOnWriteArrayList<Panel> = CopyOnWriteArrayList(),
         /** topic -> панели, подписанные на тему */
         val topicMap: ConcurrentHashMap<String, MutableList<Panel>> = ConcurrentHashMap(),
         @Volatile var client: MqttClient? = null,
         @Volatile var state: ConnectionState = ConnectionState.CONNECTING,
         @Volatile var connectedAtMs: Long = 0L,
-        @Volatile var demoFuture: java.util.concurrent.ScheduledFuture<*>? = null
+        @Volatile var demoFuture: java.util.concurrent.ScheduledFuture<*>? = null,
+        /** время последнего сообщения по клиенту (0 — сообщений не было) */
+        @Volatile var lastDataAtMs: Long = 0L,
+        /** предупреждение «данные не приходят» сейчас показано */
+        @Volatile var noData: Boolean = false,
+        @Volatile var noDataSinceMs: Long = 0L,
+        /** сколько минут тишины показано в уведомлении (обновление счётчика) */
+        @Volatile var noDataShownMin: Long = 0L
     ) {
         fun buildTopicMap() {
             topicMap.clear()
@@ -201,6 +230,12 @@ class MqttService : Service() {
         Thread(r, "demo-publisher")
     }
 
+    /** Проверка тишины «данные не приходят» — раз в 30 с, пока жив сервис */
+    private val noDataExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "mqtt-no-data-watch")
+    }
+    private var noDataFuture: java.util.concurrent.ScheduledFuture<*>? = null
+
     /** Сканер топиков: пока включён, держим подписку на `#` у сканируемого клиента */
     @Volatile
     private var scanning = false
@@ -215,6 +250,10 @@ class MqttService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ensureNoDataChannel()
+        noDataFuture = noDataExecutor.scheduleWithFixedDelay(
+            { checkNoData() }, 30, 30, java.util.concurrent.TimeUnit.SECONDS
+        )
     }
 
     /**
@@ -303,6 +342,7 @@ class MqttService : Service() {
         }
         val existing = entries[conn.id]
         if (existing != null && existing.client?.isConnected == true) {
+            existing.conn = conn
             existing.panels.clear()
             existing.panels.addAll(panelList)
             val old = existing.topicMap.keys.toSet()
@@ -392,6 +432,8 @@ class MqttService : Service() {
         Log.i(TAG, "connectComplete ${entry.conn.name} reconnect=$reconnect")
         ImportLog.write(this, "CONNECTED ${entry.conn.name} $serverURI (reconnect=$reconnect), подписок=${entry.topicMap.size}")
         entry.connectedAtMs = System.currentTimeMillis()
+        // после (пере)подключения тишина считается заново — от момента соединения
+        if (entry.noData) clearNoData(entry, "переподключение — тишина считается заново")
         publishStates()
         setState(entry, ConnectionState.CONNECTED)
         // Подписку выносим в отдельный поток, чтобы не вызывать блокирующий
@@ -535,6 +577,8 @@ class MqttService : Service() {
         Log.w(TAG, "connectionLost ${entry.conn.name}", cause)
         ImportLog.write(this, "CONNECTION LOST ${entry.conn.name}: ${cause?.javaClass?.simpleName}: ${cause?.message}")
         // Paho с automaticReconnect сам восстановит соединение
+        // обрыв виден в статусе подключения — предупреждение о тишине снимаем
+        if (entry.noData) clearNoData(entry, "соединение потеряно")
         setState(entry, ConnectionState.CONNECTING)
     }
 
@@ -543,6 +587,9 @@ class MqttService : Service() {
         // Реестр для сканера топиков пишется всегда
         topics.record(topic ?: "", payloadBytes, connectionId = entry.conn.id)
         val time = System.currentTimeMillis()
+        entry.lastDataAtMs = time
+        // данные пошли — предупреждение снимаем сразу, не дожидаясь тика
+        if (entry.noData) clearNoData(entry, "данные пошли")
         // кэш для дашборда: он мог ещё не зарегистрировать приёмник (см. lastMessages)
         rememberMessage(entry.conn.id, topic ?: "", String(payloadBytes), time)
         val intent = Intent(BROADCAST_MESSAGE).apply {
@@ -576,6 +623,7 @@ class MqttService : Service() {
     /** Закрыть одного клиента (выключатель, выход из дашборда выключенного) */
     private fun disconnectConn(connectionId: Long) {
         val entry = entries.remove(connectionId) ?: return
+        clearNoData(entry, "подключение закрыто")
         stopDemoPublisher(entry)
         disconnectClientOf(entry)
         ImportLog.write(this, "DISCONNECT ${entry.conn.name}")
@@ -603,8 +651,105 @@ class MqttService : Service() {
     }
 
     override fun onDestroy() {
+        noDataFuture?.cancel(false)
+        noDataExecutor.shutdownNow()
+        // сервис остановлен — предупреждениям больше некто следить
+        for (connId in noDataSince.keys) {
+            getSystemService(NotificationManager::class.java).cancel(noDataNotificationId(connId))
+        }
+        noDataSince = emptyMap()
         demoExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    // --- предупреждение «данные не приходят» ---
+
+    private fun noDataThreshold(entry: Entry): Int =
+        entry.conn.staleWarnMin ?: NoDataWatch.DEFAULT_MINUTES
+
+    private fun noDataMinutes(entry: Entry, now: Long): Long =
+        NoDataWatch.silentMinutes(now, entry.lastDataAtMs, entry.connectedAtMs)
+
+    private fun noDataNotificationId(connId: Long): Int =
+        NO_DATA_NOTIFY_ID_BASE + connId.toInt()
+
+    /**
+     * Периодическая проверка тишины. Соединение при этом живо, и без
+     * предупреждения «подключено» выглядит как норма, хотя показания стоят.
+     * Порог — настройка подключения (по умолчанию 5 минут).
+     */
+    private fun checkNoData() {
+        val now = System.currentTimeMillis()
+        for (entry in entries.values) {
+            val connected = entry.state == ConnectionState.CONNECTED &&
+                entry.client?.isConnected == true
+            val stale = NoDataWatch.isStale(
+                now, entry.lastDataAtMs, entry.connectedAtMs, connected,
+                entry.topicMap.isNotEmpty(), noDataThreshold(entry)
+            )
+            if (stale != entry.noData) {
+                if (stale) raiseNoData(entry, now) else clearNoData(entry, "условие больше не выполняется")
+            } else if (stale) {
+                // «уже N мин» в уведомлении и на карточке — обновляем,
+                // когда сменилась целая минута
+                val minutes = noDataMinutes(entry, now)
+                if (minutes != entry.noDataShownMin) {
+                    entry.noDataShownMin = minutes
+                    // смахнутое уведомление не возвращаем — оно всплывёт заново
+                    // только при новом наступлении предупреждения
+                    if (noDataNotificationShown(noDataNotificationId(entry.conn.id))) {
+                        showNoDataNotification(entry, minutes)
+                    }
+                    broadcastNoData(entry.conn.id, STATUS_NO_DATA_TICK)
+                }
+            }
+        }
+    }
+
+    private fun raiseNoData(entry: Entry, now: Long) {
+        entry.noData = true
+        entry.noDataSinceMs = NoDataWatch.sinceMs(entry.lastDataAtMs, entry.connectedAtMs)
+        entry.noDataShownMin = noDataMinutes(entry, now)
+        publishNoData()
+        showNoDataNotification(entry, entry.noDataShownMin)
+        ImportLog.write(this, "NO DATA ${entry.conn.name}: данных нет уже " +
+            "${entry.noDataShownMin} мин (порог ${noDataThreshold(entry)} мин)")
+        broadcastNoData(entry.conn.id, STATUS_NO_DATA + getString(
+            R.string.no_data_text, entry.conn.name,
+            formatNoDataDuration(this, entry.noDataShownMin)
+        ))
+    }
+
+    /** Данные пошли либо соединение закрыто/оборвалось — предупреждение снять */
+    private fun clearNoData(entry: Entry, reason: String) {
+        if (!entry.noData) return
+        entry.noData = false
+        ImportLog.write(this, "NO DATA OFF ${entry.conn.name}: $reason")
+        publishNoData()
+        getSystemService(NotificationManager::class.java)
+            .cancel(noDataNotificationId(entry.conn.id))
+        broadcastNoData(entry.conn.id, STATUS_NO_DATA_OFF)
+    }
+
+    private fun publishNoData() {
+        noDataSince = entries.values.filter { it.noData }
+            .associate { it.conn.id to it.noDataSinceMs }
+    }
+
+    private fun broadcastNoData(connectionId: Long, status: String) {
+        val intent = Intent(BROADCAST_STATUS).apply {
+            putExtra(EXTRA_STATUS, status)
+            putExtra(EXTRA_CONNECTION_ID, connectionId)
+        }
+        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
+    }
+
+    private fun showNoDataNotification(entry: Entry, minutes: Long) {
+        showNoDataNotification(
+            noDataNotificationId(entry.conn.id), entry.conn.id,
+            getString(R.string.no_data_text, entry.conn.name,
+                formatNoDataDuration(this, minutes))
+        )
     }
 
     // --- статусы: карта состояний + локальная рассылка ---
@@ -669,6 +814,65 @@ class MqttService : Service() {
     }
 }
 
+/** «5 мин» / «1 ч 07 мин» — статус карточки и уведомление о тишине */
+fun formatNoDataDuration(context: Context, minutes: Long): String =
+    if (minutes >= 60) {
+        context.getString(R.string.no_data_duration_h, minutes / 60, minutes % 60)
+    } else {
+        context.getString(R.string.no_data_duration_m, minutes)
+    }
+
+// --- предупреждение «данные не приходят»: канал и уведомление общие для MQTT
+//     (MqttService) и Народного Мониторинга (NarodmonService) ---
+
+/** Канал предупреждения: отдельный от постоянных уведомлений сервисов —
+ *  громкий, закрывается смахиванием. Повторный вызов безвреден */
+internal fun Context.ensureNoDataChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val channel = NotificationChannel(
+            MqttService.CHANNEL_NO_DATA,
+            getString(R.string.no_data_channel),
+            NotificationManager.IMPORTANCE_HIGH
+        )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+}
+
+/** Уведомление с этим id ещё показано (не закрыто и не смахнуто)? */
+internal fun Context.noDataNotificationShown(notifyId: Int): Boolean =
+    getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == notifyId }
+
+/** Уведомление «данные не приходят»; тап — сразу в дашборд подключения */
+internal fun Context.showNoDataNotification(notifyId: Int, connectionId: Long, text: String) {
+    // Android 13+: без разрешения уведомление молча не покажется
+    if (Build.VERSION.SDK_INT >= 33 &&
+        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+    ) return
+    // «назад» из дашборда ведёт на список подключений
+    val open = TaskStackBuilder.create(this)
+        .addNextIntent(Intent(this, ru.mqtt.panel.ui.MainActivity::class.java))
+        .addNextIntent(
+            Intent(this, ru.mqtt.panel.ui.DashboardActivity::class.java)
+                .putExtra(ru.mqtt.panel.ui.DashboardActivity.EXTRA_CONNECTION_ID, connectionId)
+        )
+        .getPendingIntent(
+            connectionId.toInt(),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    val notification = NotificationCompat.Builder(this, MqttService.CHANNEL_NO_DATA)
+        .setSmallIcon(R.drawable.ic_mqtt)
+        .setContentTitle(getString(R.string.no_data_title))
+        .setContentText(text)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+        .setContentIntent(open)
+        .setAutoCancel(true)
+        // обновление счётчика «уже N мин» не должно звенеть заново
+        .setOnlyAlertOnce(true)
+        .build()
+    getSystemService(NotificationManager::class.java).notify(notifyId, notification)
+}
+
 /** Запуск/переиспользование подключения (не рвёт остальные).
  *  force=true — явное действие пользователя: игнорирует 5-минутный
  *  backoff после отказа авторизации (креды могли уже исправить) */
@@ -698,6 +902,11 @@ fun Context.mqttConfigChanged() {
         action = MqttService.ACTION_CONFIG_CHANGED
     }
     startService(intent)
+    // аккаунт Народного Мониторинга живёт в своём сервисе и тоже должен
+    // перечитать ключ/логин/панели — иначе работал со старыми до рестарта
+    startService(Intent(this, NarodmonService::class.java).apply {
+        action = NarodmonService.ACTION_CONFIG_CHANGED
+    })
 }
 
 /** Полный останов сервиса (все подключения) */

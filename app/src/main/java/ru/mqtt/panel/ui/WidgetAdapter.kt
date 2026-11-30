@@ -62,10 +62,18 @@ class WidgetAdapter(
     /** Позиция панели в видимом списке; -1 — скрыта фильтром */
     private fun visibleIndex(panelId: Long): Int = visible.indexOfFirst { it.id == panelId }
 
+    /** Позиция карточки в сетке (с учётом фильтра избранного); -1 — не показана */
+    fun adapterPositionOf(panelId: Long): Int = visibleIndex(panelId)
+
     /** Пересобрать видимый список и полностью обновить RecyclerView */
     private fun rebuildVisible() {
         visible.clear()
-        visible.addAll(if (favoritesOnly) items.filter { it.favorite } else items)
+        // Мультиграфик Народмона не бывает «избранным» (избранное ставится на
+        // датчик, а у него их несколько): под фильтром ★ он остаётся на экране,
+        // иначе панель исчезала бы без способа вернуть её
+        visible.addAll(if (favoritesOnly) items.filter {
+            it.favorite || (it.source == "narodmon" && it.type == WidgetType.MULTI_CHART)
+        } else items)
         notifyDataSetChanged()
     }
 
@@ -602,7 +610,9 @@ class WidgetAdapter(
          *  аккаунте платформы (userFavorites), у MQTT-панелей его брать негде. */
         private fun showMenu(anchor: View, panel: Panel) {
             val ctx = anchor.context
-            val narodmon = panel.source == "narodmon"
+            // избранное ставится на один датчик — мультиграфику Народмона
+            // (несколько линий) пункт не показываем
+            val narodmon = panel.source == "narodmon" && panel.type != WidgetType.MULTI_CHART
             val titles = buildList {
                 add(ctx.getString(R.string.edit_panel))
                 if (narodmon) add(ctx.getString(

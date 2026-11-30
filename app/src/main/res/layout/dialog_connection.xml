@@ -228,6 +228,23 @@
 
         </LinearLayout>
 
+        <!-- Предупреждение «данные не приходят»: общее для MQTT и Народмона, поэтому
+             вне layout_mqtt. По умолчанию: MQTT 5 мин, Народмон 10 мин; 0 — не предупреждать -->
+        <com.google.android.material.textfield.TextInputLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="@string/field_stale_warn_min"
+            app:helperText="@string/stale_default_hint">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/et_stale_min"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:inputType="number" />
+
+        </com.google.android.material.textfield.TextInputLayout>
+
         <!-- История из Grafana (только для MQTT): живые точки остаются из MQTT,
              история чипов 1d/1w/1m/1y тянется из InfluxDB. Общее на подключение. -->
         <LinearLayout

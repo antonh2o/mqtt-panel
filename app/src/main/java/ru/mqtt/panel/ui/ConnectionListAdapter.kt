@@ -33,6 +33,12 @@ class ConnectionListAdapter(
     private var nmState: ConnectionState? = null
     private var nmAlive: Boolean = false
 
+    /** Предупреждение «данные не приходят»: connId -> с какого момента данных нет */
+    private var noDataSince: Map<Long, Long> = emptyMap()
+
+    /** То же для аккаунта Народного Мониторинга (замолчавшие датчики панелей) */
+    private var nmNoData: Map<Long, Long> = emptyMap()
+
     // цвета светодиодов
     private val cGreen = 0xFF43A047.toInt()
     private val cRed = 0xFFE53935.toInt()
@@ -53,11 +59,15 @@ class ConnectionListAdapter(
     fun setMqttStates(
         mqtt: Map<Long, ConnectionState>,
         narodmon: ConnectionState?,
-        narodmonAlive: Boolean
+        narodmonAlive: Boolean,
+        noData: Map<Long, Long> = emptyMap(),
+        narodmonNoData: Map<Long, Long> = emptyMap()
     ) {
         mqttStates = mqtt
         nmState = narodmon
         nmAlive = narodmonAlive
+        noDataSince = noData
+        nmNoData = narodmonNoData
         notifyItemRangeChanged(0, itemCount)
     }
 
@@ -156,9 +166,20 @@ class ConnectionListAdapter(
                     status(ledNarodmon, tvLedNarodmon, cGray,
                         label("Narodmon", ctx.getString(R.string.state_not_started)))
                 } else {
-                    val (color, text) = when (nmState) {
-                        ConnectionState.CONNECTED -> cGreen to ctx.getString(R.string.state_online)
-                        ConnectionState.CONNECTING -> cYellow to ctx.getString(R.string.state_connecting)
+                    // опрос идёт, а показания датчиков стоят — жёлтый вместо зелёного
+                    val silentSince =
+                        if (nmState == ConnectionState.CONNECTED) nmNoData[conn.id] else null
+                    val (color, text) = when {
+                        silentSince != null -> {
+                            val minutes =
+                                (System.currentTimeMillis() - silentSince).coerceAtLeast(0L) / 60_000L
+                            cYellow to ctx.getString(
+                                R.string.state_no_data,
+                                ru.mqtt.panel.mqtt.formatNoDataDuration(ctx, minutes)
+                            )
+                        }
+                        nmState == ConnectionState.CONNECTED -> cGreen to ctx.getString(R.string.state_online)
+                        nmState == ConnectionState.CONNECTING -> cYellow to ctx.getString(R.string.state_connecting)
                         else -> cRed to ctx.getString(R.string.state_error)
                     }
                     status(ledNarodmon, tvLedNarodmon, color, label("Narodmon", text))
@@ -169,9 +190,20 @@ class ConnectionListAdapter(
                 // подключения живут параллельно: нет в сервисе — выключено/не подключалось
                 val mqttState = mqttStates[conn.id]
                 if (mqttState != null) {
-                    val (color, text) = when (mqttState) {
-                        ConnectionState.CONNECTED -> cGreen to ctx.getString(R.string.state_connected)
-                        ConnectionState.CONNECTING -> cYellow to ctx.getString(R.string.state_connecting)
+                    // соединение живо, а показания стоят — жёлтый вместо зелёного
+                    val silentSince =
+                        if (mqttState == ConnectionState.CONNECTED) noDataSince[conn.id] else null
+                    val (color, text) = when {
+                        silentSince != null -> {
+                            val minutes =
+                                (System.currentTimeMillis() - silentSince).coerceAtLeast(0L) / 60_000L
+                            cYellow to ctx.getString(
+                                R.string.state_no_data,
+                                ru.mqtt.panel.mqtt.formatNoDataDuration(ctx, minutes)
+                            )
+                        }
+                        mqttState == ConnectionState.CONNECTED -> cGreen to ctx.getString(R.string.state_connected)
+                        mqttState == ConnectionState.CONNECTING -> cYellow to ctx.getString(R.string.state_connecting)
                         else -> cRed to ctx.getString(R.string.state_error)
                     }
                     status(ledMqtt, tvLedMqtt, color, label("MQTT", text))

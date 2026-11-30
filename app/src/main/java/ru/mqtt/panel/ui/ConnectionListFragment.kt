@@ -54,7 +54,10 @@ class ConnectionListFragment : Fragment() {
         adapter.setMqttStates(
             ru.mqtt.panel.mqtt.MqttService.states,
             ru.mqtt.panel.mqtt.NarodmonService.connectionState,
-            ru.mqtt.panel.mqtt.NarodmonService.serviceAlive
+            ru.mqtt.panel.mqtt.NarodmonService.serviceAlive,
+            // жёлтый «нет данных N мин» на карточке, пока предупреждение активно
+            ru.mqtt.panel.mqtt.MqttService.noDataSince,
+            ru.mqtt.panel.mqtt.NarodmonService.noDataSince
         )
     }
 
@@ -353,6 +356,9 @@ class ConnectionListFragment : Fragment() {
             root.findViewById<EditText>(R.id.et_keepalive).setText(conn.keepAlive.toString())
             root.findViewById<EditText>(R.id.et_client_id).setText(conn.clientId)
             root.findViewById<EditText>(R.id.et_topic_prefix).setText(conn.topicPrefix)
+            root.findViewById<EditText>(R.id.et_stale_min)
+                .setText((conn.staleWarnMin
+                    ?: ru.mqtt.panel.data.NoDataWatch.defaultMinutes(conn.narodmon)).toString())
             cbNarodmon.isChecked = conn.narodmon
             root.findViewById<EditText>(R.id.et_api_key).setText(conn.apiKey)
             cbNmHttp.isChecked = NarodmonApi.allowInsecureHttp(requireContext())
@@ -373,6 +379,8 @@ class ConnectionListFragment : Fragment() {
             root.findViewById<EditText>(R.id.et_port).setText("1883")
             root.findViewById<EditText>(R.id.et_keepalive).setText("60")
             root.findViewById<EditText>(R.id.et_client_id).setText("")
+            // порог пуст: по умолчанию 5 мин, для Народмона — 10 (подставится при сохранении)
+            root.findViewById<EditText>(R.id.et_stale_min).setText("")
             root.findViewById<CheckBox>(R.id.cb_clean).isChecked = true
         }
 
@@ -413,6 +421,10 @@ class ConnectionListFragment : Fragment() {
                     clientId = root.findViewById<EditText>(R.id.et_client_id).text.toString().trim(),
                     topicPrefix = if (isNarodmon) "" else
                         root.findViewById<EditText>(R.id.et_topic_prefix).text.toString().trim().trimEnd('/'),
+                    // пустое поле = порог по умолчанию (5 мин, для Народмона 10); 0 выключает
+                    staleWarnMin = root.findViewById<EditText>(R.id.et_stale_min).text.toString().trim()
+                        .toIntOrNull()?.coerceAtLeast(0)
+                        ?: ru.mqtt.panel.data.NoDataWatch.defaultMinutes(isNarodmon),
                     narodmon = isNarodmon,
                     apiKey = apiKey,
                     ghUrl = if (ghOn) etGhUrl.text.toString().trim().trimEnd('/') else null,

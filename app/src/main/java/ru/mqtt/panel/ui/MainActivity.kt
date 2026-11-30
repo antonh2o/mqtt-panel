@@ -43,9 +43,29 @@ class MainActivity : AppCompatActivity() {
 
     private var exportedJson: String = ""
 
+    /** Подключения, для которых тост «данные не приходят» уже показан:
+     *  повторно — только после снятия предупреждения и нового наступления */
+    private val noDataAnnounced = mutableSetOf<Long>()
+
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val status = intent?.getStringExtra(MqttService.EXTRA_STATUS) ?: return
+            // «данные не приходят»: тост при наступлении; счётчик минут и снятие
+            // обновляет карточка подключения — подзаголовок тулбара не трогаем
+            if (status.startsWith(MqttService.STATUS_NO_DATA)) {
+                val connId = intent.getLongExtra(MqttService.EXTRA_CONNECTION_ID, -1L)
+                if (noDataAnnounced.add(connId)) {
+                    Toast.makeText(this@MainActivity,
+                        status.removePrefix(MqttService.STATUS_NO_DATA), Toast.LENGTH_LONG).show()
+                }
+                return
+            }
+            if (status.startsWith("no_data_")) {
+                if (status == MqttService.STATUS_NO_DATA_OFF) {
+                    noDataAnnounced.remove(intent.getLongExtra(MqttService.EXTRA_CONNECTION_ID, -1L))
+                }
+                return
+            }
             binding.toolbar.subtitle = when {
                 status == ConnectionState.CONNECTED.name -> getString(R.string.connected)
                 status == ConnectionState.CONNECTING.name -> getString(R.string.connecting)
@@ -54,6 +74,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    /** Android 13+: без разрешения уведомление «данные не приходят» не покажется.
+     *  Спрашиваем один раз: после отказа повторный запрос система уже не покажет,
+     *  включают в настройках уведомлений приложения */
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     /** Импорт из нашего формата */
     private val importLauncher =
@@ -149,6 +175,18 @@ class MainActivity : AppCompatActivity() {
                 .commit()
         }
         handleYandexOAuth(intent.data)
+        askNotificationPermissionOnce()
+    }
+
+    private fun askNotificationPermissionOnce() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        val prefs = getSharedPreferences("notifications", MODE_PRIVATE)
+        if (prefs.getBoolean("permission_asked", false)) return
+        prefs.edit().putBoolean("permission_asked", true).apply()
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return
+        notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
 
     override fun onCreateOptionsMenu(menu: android.view.Menu): Boolean {
@@ -459,7 +497,13 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this@MainActivity,
                     if (ok) R.string.mqtt_share_imported else R.string.import_error,
                     Toast.LENGTH_LONG).show()
-                if (ok) recreate()
+                if (ok) {
+                    // новые ClientID/креды/брокеры вступают сразу: без сброса старые
+                    // клиенты жили дальше, и подключение с прежним id цеплялось
+                    // к старому соединению (чужие подписки и момент подключения)
+                    mqttConfigChanged()
+                    recreate()
+                }
             }
         }
         if (enc != "aes") { importWith(""); return }

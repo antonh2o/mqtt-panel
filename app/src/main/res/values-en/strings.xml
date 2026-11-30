@@ -115,6 +115,18 @@
     <string name="state_error">connection error</string>
     <string name="auth_failed_hint">Broker rejected the username/password — fix the connection settings</string>\n    <string name="mqtt_parallel_status">Connected clients: %1$d of %2$d</string>
     <string name="state_inactive">not connected</string>
+    <!-- No-data warning (MQTT): card, notification, threshold setting -->
+    <string name="state_no_data">no data for %1$s</string>
+    <string name="no_data_duration_m">%1$d min</string>
+    <string name="no_data_duration_h">%1$d h %02d min</string>
+    <string name="no_data_channel">No data coming in</string>
+    <string name="no_data_title">No data coming in</string>
+    <string name="no_data_text">%1$s: no data for %2$s</string>
+    <!-- Народный Мониторинг no-data warning: sensors that used to update and went silent -->
+    <string name="nm_no_data_text">%1$s: readings stopped updating %3$s ago, sensors: %2$d — %4$s</string>
+    <string name="nm_no_data_short">%1$s: readings stopped updating %3$s ago, sensors: %2$d</string>
+    <string name="stale_default_hint">Default: 5 min, 10 min for Narodmon</string>
+    <string name="field_stale_warn_min">Warn if no data for longer than, min (0 — never)</string>
     <string name="state_checking">checking…</string>
     <string name="state_unreachable">no answer</string>
     <string name="state_online">online</string>
@@ -192,6 +204,10 @@
     <string name="series_add">Add series</string>
     <string name="series_remove">Remove series</string>
     <string name="multi_need_series">Add at least one series with a topic</string>
+    <!-- Народный Мониторинг multi-chart: lines are account sensors -->
+    <string name="series_sensor_hint">Sensor — tap to pick</string>
+    <string name="series_sensor_pick_title">Sensor for the chart line</string>
+    <string name="multi_need_sensor">Pick at least one sensor</string>
 
     <!-- Narodmon -->
     <string name="narodmon_account">Narodmon (account)</string>

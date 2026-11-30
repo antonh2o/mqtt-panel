@@ -22,8 +22,10 @@ import kotlinx.coroutines.launch
 import ru.mqtt.panel.R
 import ru.mqtt.panel.data.MqttConnection
 import ru.mqtt.panel.data.NarodmonApi
+import ru.mqtt.panel.data.NoDataWatch
 import ru.mqtt.panel.data.ImportLog
 import ru.mqtt.panel.data.Panel
+import ru.mqtt.panel.data.narodmonSensorIds
 import ru.mqtt.panel.ui.MainActivity
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -47,6 +49,9 @@ class NarodmonService : Service() {
         const val ACTION_CONNECT = "ru.mqtt.panel.NM_CONNECT"
         const val ACTION_DISCONNECT = "ru.mqtt.panel.NM_DISCONNECT"
         const val ACTION_SYNC_PANELS = "ru.mqtt.panel.NM_SYNC_PANELS"
+        /** Импорт/восстановление конфига: перечитать подключение и панели —
+         *  сервис работал бы со старым ключом, логином и порогом предупреждения */
+        const val ACTION_CONFIG_CHANGED = "ru.mqtt.panel.NM_CONFIG_CHANGED"
         const val EXTRA_CONNECTION = "connection"
         const val EXTRA_PANELS = "panels"
         /** Список ID датчиков, помеченных звёздочкой на платформе (fav=1) */
@@ -70,6 +75,18 @@ class NarodmonService : Service() {
         @Volatile
         var connectedAt: Long = 0L
 
+        /** Подключения с активным предупреждением «данные не приходят»:
+         *  connId -> время последнего свежего показания самого раннего из
+         *  замолчавших датчиков. Читает главный экран — жёлтый статус карточки
+         *  (аналог MqttService.noDataSince) */
+        @Volatile
+        var noDataSince: Map<Long, Long> = emptyMap()
+            private set
+
+        /** id уведомлений предупреждения — свой диапазон, чтобы не пересекаться
+         *  с предупреждениями MQTT-подключений */
+        private const val NO_DATA_NOTIFY_ID_BASE = 3000
+
         fun uptimeSeconds(): Long =
             if (connectedAt == 0L) -1L else (System.currentTimeMillis() - connectedAt) / 1000L
 
@@ -90,6 +107,16 @@ class NarodmonService : Service() {
     private val polling = AtomicBoolean(false)
     private var backoff = 1
 
+    // --- предупреждение «данные не приходят» ---
+    /** id датчика -> время последнего СВЕЖЕГО показания (мс, время платформы).
+     *  Предупреждаем только о тех, кто в этой сессии уже обновлялся и замолчал:
+     *  панель на давно отключённое устройство не должна держать предупреждение
+     *  постоянным */
+    private val lastFreshAt = HashMap<Int, Long>()
+    private val sensorNames = HashMap<Int, String>()
+    /** текст показанного предупреждения; null — предупреждения нет */
+    private var noDataShownText: String? = null
+
     private val pollLoop = object : Runnable {
         override fun run() {
             // значения опрашиваются всегда: пауза на время пакета истории
@@ -103,7 +130,12 @@ class NarodmonService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // признак «сервис запущен» для карточки на главном экране: сбрасывался
+        // в onDestroy, но нигде не выставлялся — карточка Народмона всегда была
+        // серой «не запускался»
+        serviceAlive = true
         createNotificationChannel()
+        ensureNoDataChannel()
     }
 
     /**
@@ -125,6 +157,11 @@ class NarodmonService : Service() {
                 @Suppress("UNCHECKED_CAST")
                 val list = intent.getSerializableExtra(EXTRA_PANELS) as? ArrayList<Panel> ?: ArrayList()
                 startForeground(NOTIFICATION_ID, buildNotification(getString(R.string.narodmon_polling)))
+                // другое подключение: предупреждение прежнего снять, счётчик
+                // свежих датчиков начинается заново
+                clearNoData("подключение закрыто")
+                lastFreshAt.clear()
+                sensorNames.clear()
                 connection = conn
                 activeConnectionId = conn.id
                 panels.clear()
@@ -147,9 +184,42 @@ class NarodmonService : Service() {
                 panels.clear()
                 panels.addAll(list)
             }
+            ACTION_CONFIG_CHANGED -> {
+                // перечитать аккаунт и панели из свежего конфига (процессный кэш
+                // репозитория уже обновлён импортом). Не «стоп + старт»: остановка
+                // сервиса асинхронна и могла бы догнать уже перезапущенный опрос
+                val connId = activeConnectionId
+                if (connId != -1L) scope.launch {
+                    val repo = ru.mqtt.panel.data.AppRepository(applicationContext)
+                    val fresh = repo.getConnection(connId)
+                    val freshPanels = fresh?.let { repo.getPanels(connId) }.orEmpty()
+                    clearNoData("конфиг перезачитан")
+                    lastFreshAt.clear()
+                    sensorNames.clear()
+                    ImportLog.write(applicationContext,
+                        "NARODMON CONFIG CHANGED: ${fresh?.name ?: "подключение удалено"}, панелей=${freshPanels.size}")
+                    if (fresh == null) {
+                        handler.removeCallbacks(pollLoop)
+                        connection = null
+                        activeConnectionId = -1L
+                        panels.clear()
+                        connectionState = ConnectionState.DISCONNECTED
+                        broadcastStatus(ConnectionState.DISCONNECTED)
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    } else {
+                        connection = fresh
+                        panels.clear()
+                        panels.addAll(freshPanels)
+                    }
+                }
+            }
             ACTION_DISCONNECT -> {
                 handler.removeCallbacks(pollLoop)
                 scope.launch {
+                    clearNoData("подключение закрыто")
+                    lastFreshAt.clear()
+                    sensorNames.clear()
                     connection = null
                     activeConnectionId = -1L
                     panels.clear()
@@ -180,6 +250,13 @@ class NarodmonService : Service() {
                 val snapshot = NarodmonApi.fetchOwnSnapshot(applicationContext, conn.apiKey)
                 val sensors = supplementFromDevices(conn, snapshot)
                 deliver(conn, sensors)
+                // показания доставлены: сверить, кто из обновлявшихся датчиков
+                // замолчал. Слежка — вспомогательная функция: её сбой не должен
+                // переводить статус опроса в «подключение…»
+                runCatching { checkNoData(conn, sensors) }.onFailure { e ->
+                    ImportLog.write(applicationContext,
+                        "NARODMON no-data check failed: ${e.javaClass.simpleName}: ${e.message}")
+                }
             } catch (e: NarodmonApi.AuthRequiredException) {
                 // 401 «Авторизуйтесь»: сессия слетела на платформе (её сбрасывают,
                 // например, при создании нового API-ключа). ensureLogon при старте
@@ -202,7 +279,9 @@ class NarodmonService : Service() {
                     if (relogged) {
                         ImportLog.write(applicationContext,
                             "NARODMON poll: 401 — сессия слетела, повторный userLogon ok, пробую снова")
-                        deliver(conn, NarodmonApi.fetchOwnSensors(applicationContext, conn.apiKey))
+                        val fresh = NarodmonApi.fetchOwnSensors(applicationContext, conn.apiKey)
+                        deliver(conn, fresh)
+                        runCatching { checkNoData(conn, fresh) }
                     } else {
                         ImportLog.write(applicationContext,
                             "NARODMON poll failed: ${e.javaClass.simpleName}: ${e.message} (повторный логин отложен/не удался)")
@@ -258,10 +337,11 @@ class NarodmonService : Service() {
         conn: MqttConnection, snapshot: NarodmonApi.Snapshot
     ): List<NarodmonApi.NmSensor> {
         val have = snapshot.sensors.associateBy { it.id }
-        val missing = panels.mapNotNull { p ->
-            val id = p.topicSubscribe.toIntOrNull() ?: return@mapNotNull null
-            if (have.containsKey(id)) null else id
-        }
+        // датчики панелей: у одиночного графика — topicSubscribe, у мультиграфика
+        // — все его серии (панель без единого датчика в «my»-ответе — «пропавшая»)
+        val missing = panels.flatMap { it.narodmonSensorIds() }
+            .distinct()
+            .filter { !have.containsKey(it) }
         if (missing.isEmpty() || snapshot.devices.isEmpty()) return snapshot.sensors
         val now = System.currentTimeMillis()
         if (now - lastOnDeviceAt < 10 * 60_000L) return snapshot.sensors
@@ -341,6 +421,82 @@ class NarodmonService : Service() {
         lastMessages[conn.id] = msgs.takeLast(50).toMutableList()
     }
 
+    // --- предупреждение «данные не приходят» ---
+
+    private fun noDataNotificationId(connId: Long): Int =
+        NO_DATA_NOTIFY_ID_BASE + connId.toInt()
+
+    /**
+     * После успешного опроса: какие датчики панелей замолчали — в этой сессии
+     * обновлялись, а теперь их показание старше порога либо не пришло.
+     * Предупреждение одно на подключение (уведомление со списком датчиков,
+     * жёлтый статус карточки, тост при наступлении); снимается, когда все
+     * показания обновились. Порог — настройка подключения (по умолчанию 10 мин).
+     */
+    private fun checkNoData(conn: MqttConnection, sensors: List<NarodmonApi.NmSensor>) {
+        val now = System.currentTimeMillis()
+        val threshold = conn.staleWarnMin ?: NoDataWatch.DEFAULT_MINUTES_NARODMON
+        // время показания из ответа — только у датчиков со значением
+        val readAt = HashMap<Int, Long>()
+        sensors.forEach { s ->
+            if (s.value != null && s.time > 0) readAt[s.id] = s.time * 1000L
+            if (s.name.isNotBlank()) sensorNames[s.id] = s.name
+        }
+        // кто обновился свежо — запоминаем: иначе он считается «никогда не обновлявшимся»
+        readAt.forEach { (id, at) ->
+            if (NoDataWatch.isFreshReading(at, now, threshold)) lastFreshAt[id] = at
+        }
+        val muted = NoDataWatch.mutedSensors(
+            panels.flatMap { it.narodmonSensorIds() }, readAt, lastFreshAt, now, threshold
+        )
+        if (muted.isEmpty()) {
+            clearNoData("показания обновились")
+            return
+        }
+        val oldest = muted.values.min()
+        val duration = formatNoDataDuration(this, (now - oldest) / 60_000L)
+        val names = muted.keys.sorted().map { sensorNames[it] ?: "#$it" }
+        val listed = names.take(3).joinToString(", ") + if (names.size > 3) "…" else ""
+        val text = getString(R.string.nm_no_data_text, conn.name, muted.size, duration, listed)
+        val notifyId = noDataNotificationId(conn.id)
+        noDataSince = noDataSince + (conn.id to oldest)
+        val shown = noDataShownText
+        if (shown == null) {
+            ImportLog.write(applicationContext, "NO DATA ${conn.name}: показания не обновляются " +
+                "уже $duration, датчиков ${muted.size}: ${names.joinToString(", ")} (порог $threshold мин)")
+            showNoDataNotification(notifyId, conn.id, text)
+            broadcastNoData(conn.id, MqttService.STATUS_NO_DATA + getString(
+                R.string.nm_no_data_short, conn.name, muted.size, duration
+            ))
+        } else if (text != shown) {
+            // закрытое уведомление не возвращаем — только при новом наступлении
+            if (noDataNotificationShown(notifyId)) showNoDataNotification(notifyId, conn.id, text)
+            broadcastNoData(conn.id, MqttService.STATUS_NO_DATA_TICK)
+        }
+        noDataShownText = text
+    }
+
+    /** Показания обновились, либо подключение/сервис закрыто — снять предупреждение */
+    private fun clearNoData(reason: String) {
+        val connId = connection?.id ?: -1L
+        if (noDataShownText != null) {
+            ImportLog.write(applicationContext, "NO DATA OFF ${connection?.name}: $reason")
+        }
+        noDataShownText = null
+        if (connId == -1L || !noDataSince.containsKey(connId)) return
+        noDataSince = noDataSince - connId
+        getSystemService(NotificationManager::class.java).cancel(noDataNotificationId(connId))
+        broadcastNoData(connId, MqttService.STATUS_NO_DATA_OFF)
+    }
+
+    private fun broadcastNoData(connectionId: Long, status: String) {
+        val intent = Intent(MqttService.BROADCAST_STATUS).apply {
+            putExtra(MqttService.EXTRA_STATUS, status)
+            putExtra(MqttService.EXTRA_CONNECTION_ID, connectionId)
+        }
+        LocalBroadcastManager.getInstance(this).sendBroadcast(intent)
+    }
+
     /** Время последней диагностической записи об успешном опросе (троттлинг 5 мин) */
     private var lastDiagLog = 0L
 
@@ -354,11 +510,12 @@ class NarodmonService : Service() {
         val missing = mutableListOf<String>()
         val noValue = mutableListOf<String>()
         panels.forEach { p ->
-            val id = p.topicSubscribe.toIntOrNull() ?: return@forEach
-            val s = have[id]
-            when {
-                s == null -> missing.add("${id} «${p.name}»")
-                s.value == null -> noValue.add("${id} «${p.name}»")
+            p.narodmonSensorIds().forEach { id ->
+                val s = have[id]
+                when {
+                    s == null -> missing.add("${id} «${p.name}»")
+                    s.value == null -> noValue.add("${id} «${p.name}»")
+                }
             }
         }
         val nowSec = now / 1000L
@@ -446,6 +603,9 @@ class NarodmonService : Service() {
 
     override fun onDestroy() {
         serviceAlive = false
+        // предупреждение «данные не приходят» больше некому поддерживать
+        clearNoData("сервис остановлен")
+        noDataSince = emptyMap()
         // Сервис умер — статус не должен остаться «Подключено»: дашборд
         // показывал зелёный ✓ с застывшим таймером, хотя опроса уже не было
         connectionState = ConnectionState.DISCONNECTED

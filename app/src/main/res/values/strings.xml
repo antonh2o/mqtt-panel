@@ -117,6 +117,18 @@
     <string name="state_error">ошибка связи</string>
     <string name="auth_failed_hint">Брокер отклонил логин/пароль — исправьте настройки подключения</string>\n    <string name="mqtt_parallel_status">Подключено клиентов: %1$d из %2$d</string>
     <string name="state_inactive">не подключено</string>
+    <!-- Предупреждение «данные не приходят» (MQTT): карточка, уведомление, настройка порога -->
+    <string name="state_no_data">нет данных %1$s</string>
+    <string name="no_data_duration_m">%1$d мин</string>
+    <string name="no_data_duration_h">%1$d ч %02d мин</string>
+    <string name="no_data_channel">Данные не приходят</string>
+    <string name="no_data_title">Данные не приходят</string>
+    <string name="no_data_text">%1$s: данные не приходят уже %2$s</string>
+    <!-- Предупреждение «данные не приходят» для Народного Мониторинга: по датчикам, которые обновлялись и замолчали -->
+    <string name="nm_no_data_text">%1$s: показания не обновляются уже %3$s, датчиков: %2$d — %4$s</string>
+    <string name="nm_no_data_short">%1$s: показания не обновляются уже %3$s, датчиков: %2$d</string>
+    <string name="stale_default_hint">По умолчанию: 5 мин, для Народмона — 10 мин</string>
+    <string name="field_stale_warn_min">Предупреждать, если данных нет дольше, мин (0 — не предупреждать)</string>
     <string name="state_checking">проверка…</string>
     <string name="state_unreachable">не отвечает</string>
     <string name="state_online">на связи</string>
@@ -192,6 +204,10 @@
     <string name="series_add">Добавить серию</string>
     <string name="series_remove">Убрать серию</string>
     <string name="multi_need_series">Добавьте хотя бы одну серию с темой</string>
+    <!-- Мультиграфик Народного Мониторинга: линии — датчики аккаунта -->
+    <string name="series_sensor_hint">Датчик — нажмите, чтобы выбрать</string>
+    <string name="series_sensor_pick_title">Датчик для линии графика</string>
+    <string name="multi_need_sensor">Выберите хотя бы один датчик</string>
 
     <!-- Народный Мониторинг -->
     <string name="narodmon_account">Narodmon (аккаунт)</string>

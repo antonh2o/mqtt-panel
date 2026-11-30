@@ -117,6 +117,10 @@ class DashboardActivity : AppCompatActivity() {
     // символ вытеснял ★ на узком экране (590x1280) в ⋮-меню. Состояние видно
     // по светодиоду на главном экране и свежести значений; обрыв сообщаем тостом
 
+    /** тост «данные не приходят» показан для этого дашборда (снять — когда
+     *  данные пошли; повторять на каждом тике счётчика не нужно) */
+    private val noDataAnnounced = HashSet<Long>()
+
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val status = intent?.getStringExtra(MqttService.EXTRA_STATUS) ?: return
@@ -124,6 +128,16 @@ class DashboardActivity : AppCompatActivity() {
             if (!status.startsWith("error:")) {
                 val stConnId = intent.getLongExtra(MqttService.EXTRA_CONNECTION_ID, -1L)
                 if (stConnId != -1L && stConnId != connectionId && !useNarodmon()) return
+            }
+            // предупреждение «данные не приходят»: тост при наступлении, а не на
+            // каждом обновлении счётчика минут
+            if (status.startsWith(MqttService.STATUS_NO_DATA)) {
+                if (noDataAnnounced.add(connectionId)) {
+                    Toast.makeText(this@DashboardActivity,
+                        status.removePrefix(MqttService.STATUS_NO_DATA), Toast.LENGTH_LONG).show()
+                }
+            } else if (status == MqttService.STATUS_NO_DATA_OFF) {
+                noDataAnnounced.remove(connectionId)
             }
             // без статус-строки ошибка соединения была бы совсем невидимой
             if (status.startsWith("error:")) {
@@ -835,7 +849,9 @@ class DashboardActivity : AppCompatActivity() {
                 val updated = readPanelForm(root, panel)
                     .copy(id = panel.id, connectionId = panel.connectionId)
                 if (updated.type == WidgetType.MULTI_CHART && updated.series.isEmpty()) {
-                    Toast.makeText(this, R.string.multi_need_series, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this,
+                        if (updated.source == "narodmon") R.string.multi_need_sensor else R.string.multi_need_series,
+                        Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 lifecycleScope.launch {
@@ -884,7 +900,9 @@ class DashboardActivity : AppCompatActivity() {
                 val newPanel = readPanelForm(root, Panel(connectionId = connectionId))
                     .copy(connectionId = connectionId)
                 if (newPanel.type == WidgetType.MULTI_CHART && newPanel.series.isEmpty()) {
-                    Toast.makeText(this, R.string.multi_need_series, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this,
+                        if (newPanel.source == "narodmon") R.string.multi_need_sensor else R.string.multi_need_series,
+                        Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 lifecycleScope.launch {
@@ -908,16 +926,45 @@ class DashboardActivity : AppCompatActivity() {
         root.findViewById<View>(R.id.btn_add_all_sensors).setOnClickListener { addAllNarodmonSensors(root) }
     }
 
+    /** Список датчиков аккаунта: (когда загружен, список) — см. loadSensors */
+    private var sensorCache: Pair<Long, List<NarodmonApi.NmSensor>>? = null
+
+    /**
+     * Датчики аккаунта для выбора. Платформа считает лимит (3 запроса/мин) и на
+     * sensorsNearby, поэтому в рамках редактора список держим в кэше пару минут:
+     * иначе третья-четвёртая линия мультиграфика упиралась в лимит.
+     */
+    private suspend fun loadSensors(): Result<List<NarodmonApi.NmSensor>> {
+        val connection = loadedConnection
+            ?: return Result.failure(IllegalStateException(getString(R.string.sensor_none)))
+        sensorCache?.let { (at, list) ->
+            if (System.currentTimeMillis() - at < 2 * 60_000L && list.isNotEmpty()) {
+                return Result.success(list)
+            }
+        }
+        // Свои датчики требуют userLogon: логинимся здесь, а не только в сервисе —
+        // иначе до добавления первой панели авторизация не происходит вовсе
+        val result = runCatching {
+            NarodmonApi.ensureLogon(applicationContext, connection.apiKey, connection.username, connection.password)
+            NarodmonApi.sensorsNearby(applicationContext, connection.apiKey)
+        }
+        result.getOrNull()?.takeIf { it.isNotEmpty() }?.let {
+            sensorCache = System.currentTimeMillis() to it
+        }
+        return result
+    }
+
+    /** Строка списка датчиков: «#id имя = значение» */
+    private fun sensorListLabels(sensors: List<NarodmonApi.NmSensor>): Array<String> = sensors.map { s ->
+        val value = s.value?.let { " = ${NarodmonApi.fmt(it)}" } ?: ""
+        "#${s.id} ${s.name}$value"
+    }.toTypedArray()
+
     private fun pickSensor(root: View, etSensor: EditText) {
-        val connection = loadedConnection ?: return
+        if (loadedConnection == null) return
         Toast.makeText(this, R.string.sensor_loading, Toast.LENGTH_SHORT).show()
         lifecycleScope.launch {
-            // Свои датчики требуют userLogon: логинимся здесь, а не только в сервисе —
-            // иначе до добавления первой панели авторизация не происходит вовсе
-            val result = runCatching {
-                NarodmonApi.ensureLogon(applicationContext, connection.apiKey, connection.username, connection.password)
-                NarodmonApi.sensorsNearby(applicationContext, connection.apiKey)
-            }
+            val result = loadSensors()
             val sensors = result.getOrElse { emptyList() }
             if (sensors.isEmpty()) {
                 // показываем причину платформы («Авторизуйтесь», лимит и т.п.), не просто «пусто»
@@ -927,13 +974,9 @@ class DashboardActivity : AppCompatActivity() {
                 Toast.makeText(this@DashboardActivity, msg, Toast.LENGTH_LONG).show()
                 return@launch
             }
-            val labels = sensors.map { s ->
-                val value = s.value?.let { " = ${NarodmonApi.fmt(it)}" } ?: ""
-                "#${s.id} ${s.name}$value"
-            }.toTypedArray()
             MaterialAlertDialogBuilder(this@DashboardActivity)
                 .setTitle(R.string.sensor_picker_title)
-                .setItems(labels) { _, which ->
+                .setItems(sensorListLabels(sensors)) { _, which ->
                     val sensor = sensors[which]
                     etSensor.setText(sensor.id.toString())
                     // пустое название панели берём от датчика
@@ -1121,45 +1164,59 @@ class DashboardActivity : AppCompatActivity() {
     private fun dotTag(root: View, id: Int): String =
         root.findViewById<View>(id).tag as? String ?: ""
 
+    /** Единица загрузки истории Народмона: одиночный график или одна серия
+     *  мультиграфика — по запросу на датчик (лимит платформы ≈3 запроса/мин) */
+    private class NmHistoryUnit(val panel: Panel, val seriesIndex: Int, val sensorId: Int) {
+        /** одиночный график — серия -1 */
+        val isSingle: Boolean get() = seriesIndex < 0
+        /** ключ runtime-кэша (у мультиграфика история лежит по сериям) */
+        val key: String get() = if (isSingle) "${panel.id}" else "${panel.id}:$seriesIndex"
+    }
+
     /**
-     * Истории графиков Народмона: для каждой narodmon-панели типа График —
-     * sensorsHistory с троттлингом из-за лимита платформы (≈3 запроса/мин):
-     * минутный опрос значений идёт всегда (1 запрос/мин), история — не чаще
-     * 2 запросов/мин (пауза 30 с). Раньше на время пакета опрос значений
-     * полностью ставился на паузу — карточки замирали на 5–15 минут.
-     * Обновление не чаще раза в 30 минут (время — в runtime-кэше панели).
+     * Истории графиков Народмона: одиночные графики и линии мультиграфиков —
+     * по запросу sensorsHistory на датчик с троттлингом из-за лимита платформы
+     * (≈3 запроса/мин): минутный опрос значений идёт всегда (1 запрос/мин),
+     * история — не чаще 2 запросов/мин (пауза 30 с). Обновление не чаще раза
+     * в 30 минут (время — в runtime-кэше).
      *
-     * Порядок: сначала карточки, видимые на экране (пользователь видит, как
-     * заполняется то, что перед глазами), затем остальные. Пустой ответ
-     * (лимит/сбой) наращивает паузу; если часть карточек осталась пустой,
-     * а часть получила данные — не глобальный лимит, делается один
-     * повторный проход по пустым с тем же нарастающим троттлингом.
+     * Порядок: сначала карточки, видимые на экране (линии мультиграфика — по
+     * порядку), затем остальные. Пустой ответ (лимит/сбой) наращивает паузу;
+     * если часть единиц осталась пустой, а часть получила данные — не
+     * глобальный лимит, делается один повторный проход по пустым.
      */
     private fun loadNarodmonChartHistory(panels: List<Panel>) {
         if (historyLoading) return
         val connection = loadedConnection ?: return
-        val chartPanels = panels.filter {
-            it.type == WidgetType.CHART && it.source == "narodmon"
+        val units = panels.filter { it.source == "narodmon" }.flatMap { panel ->
+            when (panel.type) {
+                WidgetType.CHART ->
+                    listOfNotNull(panel.topicSubscribe.trim().toIntOrNull()
+                        ?.let { NmHistoryUnit(panel, -1, it) })
+                WidgetType.MULTI_CHART ->
+                    panel.series.mapIndexedNotNull { i, s ->
+                        s.topic.trim().toIntOrNull()?.let { NmHistoryUnit(panel, i, it) }
+                    }
+                else -> emptyList()
+            }
         }
-        if (chartPanels.isEmpty()) return
+        if (units.isEmpty()) return
         historyLoading = true
         lifecycleScope.launch {
             try {
                 delay(3_000)      // не стартовать в один такт с опросом значений/логином
-                var pauseMs = 0L  // первый график — сразу после начальной паузы
+                var pauseMs = 0L  // первый запрос — сразу после начальной паузы
                 var loadedNow = false // хоть один реальный успех в этом проходе
 
-                suspend fun fetchCard(panel: Panel): Boolean {
-                    val sensorId = panel.topicSubscribe.toIntOrNull() ?: return true
-                    val period = panel.historyPeriod ?: "day"
-                    val runtime = repository.loadRuntimeValues(connectionId)
-                    val rt = runtime["${panel.id}"]
+                suspend fun fetchUnit(unit: NmHistoryUnit): Boolean {
+                    val period = unit.panel.historyPeriod ?: "day"
+                    val rt = repository.loadRuntimeValues(connectionId)[unit.key]
                     val fresh = System.currentTimeMillis() - (rt?.fetchedAt ?: 0L) < 30 * 60_000L
                     if (fresh && rt?.history?.isNotEmpty() == true && rt?.period == period) return true
 
                     if (pauseMs > 0) delay(pauseMs)
                     val points = runCatching {
-                        NarodmonApi.sensorsHistory(applicationContext, connection.apiKey, sensorId, period)
+                        NarodmonApi.sensorsHistory(applicationContext, connection.apiKey, unit.sensorId, period)
                     }.getOrElse { emptyList() }
                     if (points.isEmpty()) {
                         // пусто или отказ (лимит) — плавно увеличиваем паузу
@@ -1170,38 +1227,55 @@ class DashboardActivity : AppCompatActivity() {
                     pauseMs = 30_000L
                     loadedNow = true
 
+                    val step = points.map { ChartView.TimePoint(it.t, it.v) }
                     withContext(Dispatchers.Main) {
-                        widgetAdapter.prependHistory(panel.id, points.map { ChartView.TimePoint(it.t, it.v) })
+                        if (unit.isSingle) widgetAdapter.prependHistory(unit.panel.id, step)
+                        else widgetAdapter.prependMultiHistory(unit.panel.id, unit.seriesIndex, step)
                     }
-                    // запомнить историю и период: смена периода вызывает перезагрузку
+                    // запомнить время и период: смена периода вызывает перезагрузку
                     val all = repository.loadRuntimeValues(connectionId).toMutableMap()
-                    all["${panel.id}"] = (all["${panel.id}"]
-                        ?: AppRepository.RuntimeValue()).copy(
-                        fetchedAt = System.currentTimeMillis(),
-                        period = period
-                    )
+                    all[unit.key] = if (unit.isSingle) {
+                        (all[unit.key] ?: AppRepository.RuntimeValue()).copy(
+                            fetchedAt = System.currentTimeMillis(),
+                            period = period
+                        )
+                    } else {
+                        // историю линии пишем сразу: троттлинг «раз в 30 минут»
+                        // работает для каждой линии мультиграфика отдельно
+                        AppRepository.RuntimeValue(
+                            last = points.lastOrNull()?.v?.toString() ?: "",
+                            time = points.lastOrNull()?.t ?: 0L,
+                            history = points.map { listOf(it.t.toDouble(), it.v.toDouble()) },
+                            fetchedAt = System.currentTimeMillis(),
+                            period = period
+                        )
+                    }
                     repository.saveRuntimeValues(connectionId, all)
                     return true
                 }
 
-                // Видимые карточки — первыми
+                // Видимые карточки — первыми (sortedBy устойчив: линии одной
+                // карточки сохраняют порядок)
                 val visible = buildSet {
                     (binding.recyclerWidgets.layoutManager
                         as? androidx.recyclerview.widget.GridLayoutManager)?.let { lm ->
-                        for (p in lm.findFirstVisibleItemPosition()..lm.findLastVisibleItemPosition()) add(p)
+                        for (pos in lm.findFirstVisibleItemPosition()..lm.findLastVisibleItemPosition()) add(pos)
                     }
                 }
-                val ordered = chartPanels.sortedBy { if (panels.indexOf(it) in visible) 0 else 1 }
+                val ordered = units.sortedBy {
+                    val pos = widgetAdapter.adapterPositionOf(it.panel.id)
+                    if (pos >= 0 && pos in visible) 0 else 1
+                }
 
-                val failed = mutableListOf<Panel>()
-                for (panel in ordered) {
-                    if (fetchCard(panel)) continue
-                    failed += panel
+                val failed = mutableListOf<NmHistoryUnit>()
+                for (unit in ordered) {
+                    if (fetchUnit(unit)) continue
+                    failed += unit
                 }
                 // Что-то загрузилось, а что-то нет — не глобальный лимит:
                 // один повтор по пустым (пауза своя, нарастает дальше)
                 if (loadedNow && failed.isNotEmpty()) {
-                    for (panel in failed) fetchCard(panel)
+                    for (unit in failed) fetchUnit(unit)
                 }
             } finally {
                 historyLoading = false
@@ -1300,8 +1374,12 @@ class DashboardActivity : AppCompatActivity() {
     /** История одной карточки после смены периода: один запрос, ошибка — тостом */
     private fun reloadPanelHistory(panel: Panel) {
         val connection = loadedConnection ?: return
-        val sensorId = panel.topicSubscribe.toIntOrNull() ?: return
         val period = panel.historyPeriod ?: "day"
+        if (panel.type == WidgetType.MULTI_CHART) {
+            reloadMultiPanelHistory(panel, connection, period)
+            return
+        }
+        val sensorId = panel.topicSubscribe.toIntOrNull() ?: return
         lifecycleScope.launch {
             val result = runCatching {
                 NarodmonApi.sensorsHistory(applicationContext, connection.apiKey, sensorId, period)
@@ -1329,6 +1407,58 @@ class DashboardActivity : AppCompatActivity() {
             )
             repository.saveRuntimeValues(connectionId, all)
             refreshFullscreen(panel.id)
+        }
+    }
+
+    /**
+     * История мультиграфика Народмона после смены периода: по запросу на линию
+     * с паузой 30 с (лимит платформы). Прежние линии убираем, только когда
+     * пришла первая линия нового периода, — пустой ответ не оставляет график
+     * пустым; остальные дорисовываются по мере загрузки.
+     */
+    private fun reloadMultiPanelHistory(panel: Panel, connection: MqttConnection, period: String) {
+        val units = panel.series.mapIndexed { i, s -> i to s.topic.trim().toIntOrNull() }
+            .mapNotNull { (i, id) -> id?.let { i to it } }
+        if (units.isEmpty()) return
+        lifecycleScope.launch {
+            var firstError: String? = null
+            var replaced = false
+            for ((n, pair) in units.withIndex()) {
+                val (seriesIndex, sensorId) = pair
+                if (n > 0) delay(30_000L)
+                val result = runCatching {
+                    NarodmonApi.sensorsHistory(applicationContext, connection.apiKey, sensorId, period)
+                }
+                val points = result.getOrNull().orEmpty()
+                if (points.isEmpty()) {
+                    if (firstError == null) {
+                        firstError = result.exceptionOrNull()?.message?.take(160)
+                    }
+                    continue
+                }
+                val step = points.map { ChartView.TimePoint(it.t, it.v) }
+                withContext(Dispatchers.Main) {
+                    if (!replaced) {
+                        widgetAdapter.clearMultiHistory(panel.id)
+                        replaced = true
+                    }
+                    widgetAdapter.prependMultiHistory(panel.id, seriesIndex, step)
+                    refreshFullscreen(panel.id)
+                }
+                val all = repository.loadRuntimeValues(connectionId).toMutableMap()
+                all["${panel.id}:$seriesIndex"] = AppRepository.RuntimeValue(
+                    last = points.lastOrNull()?.v?.toString() ?: "",
+                    time = points.lastOrNull()?.t ?: 0L,
+                    history = points.map { listOf(it.t.toDouble(), it.v.toDouble()) },
+                    fetchedAt = System.currentTimeMillis(),
+                    period = period
+                )
+                repository.saveRuntimeValues(connectionId, all)
+            }
+            if (!replaced) {
+                Toast.makeText(this@DashboardActivity,
+                    getString(R.string.history_unavailable, firstError ?: "нет данных"), Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1642,17 +1772,19 @@ class DashboardActivity : AppCompatActivity() {
             if (type == WidgetType.MULTI_CHART || narodmon) View.GONE else View.VISIBLE
         root.findViewById<View>(R.id.layout_topic_pub).visibility =
             if (type == WidgetType.MULTI_CHART || narodmon) View.GONE else View.VISIBLE
-        // У narodmon вместо темы — выбор датчика
+        // У narodmon вместо темы — выбор датчика. У мультиграфика датчики
+        // выбираются в строках серий — общее поле не нужно
+        val multi = type == WidgetType.MULTI_CHART
         root.findViewById<View>(R.id.layout_topic_sensor).visibility =
-            if (narodmon) View.VISIBLE else View.GONE
+            if (narodmon && !multi) View.VISIBLE else View.GONE
         root.findViewById<View>(R.id.btn_pick_sensor).visibility =
-            if (narodmon) View.VISIBLE else View.GONE
+            if (narodmon && !multi) View.VISIBLE else View.GONE
         // и кнопка добавления всех датчиков аккаунта разом
         root.findViewById<View>(R.id.btn_add_all_sensors).visibility =
             if (narodmon) View.VISIBLE else View.GONE
-        // Период истории — только у narodmon-графиков
+        // Период истории — только у narodmon-графиков (одиночных и мультиграфика)
         root.findViewById<View>(R.id.layout_history_period).visibility =
-            if (narodmon && type == WidgetType.CHART) View.VISIBLE else View.GONE
+            if (narodmon && (type == WidgetType.CHART || multi)) View.VISIBLE else View.GONE
         val progress = type == WidgetType.PROGRESS_V || type == WidgetType.PROGRESS_H ||
             type == WidgetType.PROGRESS_C
         // Динамический цвет значения/полосы прогресса — число, текст, график,
@@ -1684,9 +1816,21 @@ class DashboardActivity : AppCompatActivity() {
         root.findViewById<View>(R.id.cb_show_time).visibility = View.VISIBLE
         // Переключились на мультиграфик при пустом списке — сразу одна пустая серия
         root.findViewById<View>(R.id.btn_add_series).setOnClickListener { addSeriesRow(root, null) }
-        if (type == WidgetType.MULTI_CHART) {
+        if (multi) {
             val container = root.findViewById<LinearLayout>(R.id.series_container)
-            if (container.childCount == 0) addSeriesRow(root, null)
+            if (container.childCount == 0) {
+                // narodmon-график переключили на мультиграфик: уже выбранный
+                // датчик переезжает первой линией
+                val seedSensor = if (narodmon) {
+                    root.findViewById<EditText>(R.id.et_topic_sensor).text.toString().trim().toIntOrNull()
+                } else null
+                addSeriesRow(
+                    root,
+                    seedSensor?.let { id ->
+                        ChartSeries(topic = id.toString(), label = cachedSensorName(id).orEmpty())
+                    }
+                )
+            }
         }
     }
 
@@ -1712,11 +1856,24 @@ class DashboardActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
         }
+        val narodmon = useNarodmon()
+        // Народный Мониторинг: линия — датчик из списка аккаунта, а не MQTT-топик.
+        // Поле не редактируется вручную (тап открывает выбор), id лежит в tag
         val etTopic = EditText(this).apply {
-            hint = getString(R.string.series_topic)
-            setText(series?.topic ?: "")
+            hint = getString(if (narodmon) R.string.series_sensor_hint else R.string.series_topic)
             textSize = 14f
-            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            inputType = if (narodmon) android.text.InputType.TYPE_CLASS_NUMBER
+            else android.text.InputType.TYPE_CLASS_TEXT
+            if (narodmon) {
+                isFocusable = false
+                isCursorVisible = false
+                series?.topic?.trim()?.toIntOrNull()?.let { id ->
+                    tag = id.toString()
+                    setText(sensorLine(id, series.label))
+                }
+            } else {
+                setText(series?.topic ?: "")
+            }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val borderless = android.util.TypedValue().also {
@@ -1759,8 +1916,9 @@ class DashboardActivity : AppCompatActivity() {
         bottom.addView(etLabel)
 
         // JSON-путь к значению темы серии (для JSON-payload'ов, например
-        // village/meteo/*): «$.light.value.value»; пусто — весь payload строкой
-        val etJson = EditText(this).apply {
+        // village/meteo/*): «$.light.value.value»; пусто — весь payload строкой.
+        // Датчику Народмона путь не нужен — значение приходит числом
+        val etJson = if (narodmon) null else EditText(this).apply {
             hint = getString(R.string.series_json)
             setText(series?.jsonPath ?: "")
             textSize = 14f
@@ -1771,7 +1929,11 @@ class DashboardActivity : AppCompatActivity() {
 
         row.addView(top)
         row.addView(bottom)
-        row.addView(etJson)
+        if (narodmon) {
+            etTopic.setOnClickListener { pickSensorForSeries(etTopic, etLabel) }
+        } else {
+            row.addView(etJson)
+        }
         btnRemove.setOnClickListener { container.removeView(row) }
         container.addView(row)
     }
@@ -1809,7 +1971,7 @@ class DashboardActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    /** Чтение серий из редактора; строки с пустой темой пропускаются */
+    /** Чтение серий из редактора; строки без темы (или без выбранного датчика) пропускаются */
     private fun readSeries(root: View): List<ChartSeries> {
         val container = root.findViewById<LinearLayout>(R.id.series_container) ?: return emptyList()
         val result = mutableListOf<ChartSeries>()
@@ -1822,18 +1984,62 @@ class DashboardActivity : AppCompatActivity() {
             val etLabel = bottom.getChildAt(1) as EditText
             // третья строка — JSON-путь (добрали с 0.2.68)
             val etJson = row.getChildAt(2) as? EditText
-            val topic = etTopic.text.toString().trim()
+            // у датчика Народного Мониторинга id лежит в tag поля, а текст поля —
+            // «#id имя» для чтения; у MQTT-серии тема — в тексте
+            val sensorId = etTopic.tag as? String
+            val typed = etTopic.text.toString().trim()
+            val topic = sensorId ?: typed
             if (topic.isEmpty()) continue
+            // подпись датчика по умолчанию — его имя (текст поля после id)
+            val fallbackLabel = if (sensorId != null) typed.substringAfter(' ').trim() else ""
             result.add(
                 ChartSeries(
                     topic = topic,
                     color = dot.tag as? String ?: CHART_PALETTE[0],
-                    label = etLabel.text.toString().trim(),
-                    jsonPath = etJson?.text?.toString()?.trim() ?: ""
+                    label = etLabel.text.toString().trim().ifBlank { fallbackLabel },
+                    jsonPath = if (sensorId != null) "" else etJson?.text?.toString()?.trim() ?: ""
                 )
             )
         }
         return result
+    }
+
+    /** Текст поля датчика в строке серии: «#id» или «#id имя» */
+    private fun sensorLine(id: Int, label: String?): String =
+        "#$id" + label?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+
+    /** Имя датчика из кэша списка — без запроса к платформе */
+    private fun cachedSensorName(id: Int): String? =
+        sensorCache?.second?.firstOrNull { it.id == id }?.name?.takeIf { it.isNotBlank() }
+
+    /**
+     * Датчик для линии мультиграфика Народного Мониторинга: список аккаунта,
+     * тап по строке ставит id в серию, а имя датчика — в подпись линии.
+     */
+    private fun pickSensorForSeries(etSensor: EditText, etLabel: EditText) {
+        Toast.makeText(this, R.string.sensor_loading, Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val result = loadSensors()
+            val sensors = result.getOrElse { emptyList() }
+            if (sensors.isEmpty()) {
+                val err = result.exceptionOrNull()?.message
+                Toast.makeText(this@DashboardActivity,
+                    err?.takeIf { it.isNotBlank() } ?: getString(R.string.sensor_none), Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            MaterialAlertDialogBuilder(this@DashboardActivity)
+                .setTitle(R.string.series_sensor_pick_title)
+                .setItems(sensorListLabels(sensors)) { _, which ->
+                    val sensor = sensors[which]
+                    val name = sensor.name.ifBlank { "#${sensor.id}" }
+                    etSensor.tag = sensor.id.toString()
+                    etSensor.setText(sensorLine(sensor.id, name))
+                    // пустую подпись линии берём от датчика
+                    if (etLabel.text.isNullOrBlank()) etLabel.setText(name)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
     }
 
     /**
@@ -1973,6 +2179,10 @@ class DashboardActivity : AppCompatActivity() {
         } else if (!userDisconnected) {
             ensureConnected()
         }
+        // Новая карточка графика Народмона (или новая линия мультиграфика):
+        // история подтягивается сразу, а не после переоткрытия дашборда —
+        // уже загруженные единицы пропускаются по fetchedAt
+        if (loadedConnection?.narodmon == true) loadNarodmonChartHistory(panels)
     }
 
     override fun onResume() {
@@ -2015,7 +2225,20 @@ class DashboardActivity : AppCompatActivity() {
         lm.unregisterReceiver(favoriteReceiver)
         // сохранить последние значения и истории графиков для мгновенного показа
         lifecycleScope.launch {
-            repository.saveRuntimeValues(connectionId, widgetAdapter.snapshotState())
+            val snapshot = widgetAdapter.snapshotState()
+            // Когда и за какой период загружена история, хранится в том же файле,
+            // а снимок адаптера этих полей не знает: переносим их из прежней
+            // записи. Раньше каждое закрытие дашборда обнуляло fetchedAt, и
+            // истории грузились заново при каждом открытии (лимит 3/мин).
+            // NonCancellable: onPause при закрытии экрана отменяет lifecycleScope
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val previous = repository.loadRuntimeValues(connectionId)
+                repository.saveRuntimeValues(connectionId, snapshot.mapValues { (key, value) ->
+                    val old = previous[key] ?: return@mapValues value
+                    if (old.fetchedAt == 0L && old.period.isEmpty()) value
+                    else value.copy(fetchedAt = old.fetchedAt, period = old.period)
+                })
+            }
         }
     }
 
