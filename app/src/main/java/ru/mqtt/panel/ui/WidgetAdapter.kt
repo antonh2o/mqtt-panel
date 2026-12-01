@@ -640,17 +640,14 @@ class WidgetAdapter(
                 .setTitle(panel.name)
                 .setAdapter(adapter) { dialog, which ->
                     dialog.dismiss()
-                    when {
-                        which == 0 -> onEdit(panel)
-                        narodmon && which == 1 -> onToggleFavorite?.invoke(panel)
-                        else -> {
-                            // без избранного пункты сдвинуты на один
-                            val shift = if (narodmon) 0 else 1
-                            when (which + shift) {
-                                1 -> onDuplicate(panel)
-                                2 -> onDelete(panel)
-                            }
-                        }
+                    // позиция пункта = позиция в titles, ветки не через «сдвиги»:
+                    // прежний when (which + shift) у narodmon-панелей отправлял
+                    // «Клонировать» в onDelete, а «Удалить» игнорировал
+                    when (which) {
+                        0 -> onEdit(panel)
+                        1 -> if (narodmon) onToggleFavorite?.invoke(panel) else onDuplicate(panel)
+                        2 -> if (narodmon) onDuplicate(panel) else onDelete(panel)
+                        else -> onDelete(panel)
                     }
                 }
                 .show()
