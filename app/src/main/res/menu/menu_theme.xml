@@ -44,4 +44,10 @@
         android:title="@string/share_log"
         app:showAsAction="never" />
 
+    <item
+        android:id="@+id/action_battery"
+        android:icon="@drawable/ic_battery"
+        android:title="@string/background_stability"
+        app:showAsAction="never" />
+
 </menu>

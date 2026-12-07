@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.ScaleGestureDetector
 import android.view.View
+import ru.mqtt.panel.R
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -242,6 +243,21 @@ class ChartView @JvmOverloads constructor(
         color = withAlpha(NEUTRAL_COLOR, 100)
         textAlign = Paint.Align.CENTER
     }
+
+    /** Граница «данные до …» у устаревшего графика: янтарный пунктир + подпись */
+    private val staleLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.25f * density
+        color = 0xFFF9A825.toInt()
+        alpha = 150
+        pathEffect = dash
+    }
+    private val staleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 10f * density
+        color = 0xFFF9A825.toInt()
+        alpha = 215
+    }
+    private val staleTimeFormat = java.text.SimpleDateFormat("dd.MM HH:mm", java.util.Locale.getDefault())
 
     private val path = Path()
     private val fillPath = Path()
@@ -611,6 +627,18 @@ class ChartView @JvmOverloads constructor(
         } }
         if (tMax == tMin) tMax = tMin + 1
 
+        // ДАННЫЕ УСТАРЕЛИ: последняя точка старше max(10% диапазона, 10 мин) —
+        // ось продлевается до «сейчас», чтобы кривая занимала левую часть, а
+        // простой времени справа был виден (раньше кривая всегда растягивалась
+        // на всю ширину и выглядела свежей, даже кончившись вчера днём).
+        val dataTMax = tMax
+        val staleBoundary = run {
+            val gap = maxOf((tMax - tMin) / 10, 10 * 60_000L)
+            System.currentTimeMillis() - dataTMax > gap
+        }
+        if (staleBoundary) tMax = System.currentTimeMillis()
+        if (tMax == tMin) tMax = tMin + 1
+
         // Пинч-масштаб: рисуем только выбранное окно времени и подгоняем
         // вертикальную шкалу под точки внутри него (иначе кривая прилипает
         // к низу графика). Окно всегда зажато в полном диапазоне данных.
@@ -856,6 +884,31 @@ class ChartView @JvmOverloads constructor(
         for (k in 1..7 step 2) {
             val gx = gutter + w * k / 8f
             canvas.drawLine(gx, h, gx, h + 2f * density, framePaint)
+        }
+
+        // ГРАНИЦА «данные до …»: янтарный пунктир у последней точки + подпись
+        // в освободившейся правой зоне (если она там не помещается — слева
+        // от линии). Не рисуется в зуме: окно может не включать границу.
+        if (staleBoundary) {
+            val bx = x(dataTMax)
+            if (bx in gutter..gutter + w) {
+                canvas.drawLine(bx, 0f, bx, h, staleLinePaint)
+                val text = context.getString(
+                    R.string.chart_stale_until,
+                    staleTimeFormat.format(java.util.Date(dataTMax))
+                )
+                val tw = staleTextPaint.measureText(text)
+                // подпись справа от линии, у НИЖНЕГО края пустой зоны: правый
+                // верх канваса занимает время последней передачи самой карточки
+                staleTextPaint.textAlign = Paint.Align.LEFT
+                val tx = if (bx + 8f * density + tw < gutter + w - 4f * density) {
+                    bx + 8f * density
+                } else {
+                    staleTextPaint.textAlign = Paint.Align.RIGHT
+                    bx - 8f * density
+                }
+                canvas.drawText(text, tx, h - 5f * density, staleTextPaint)
+            }
         }
 
         // ПОДПИСИ ОСЕЙ (полный экран): X — «Время» по центру под метками,

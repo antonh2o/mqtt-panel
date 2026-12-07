@@ -110,6 +110,11 @@
     <string name="connection_disabled_toast">Connection is disabled — turn the switch on the card back on</string>
     <string name="state_disabled">disabled</string>
     <string name="led_status">%1$s: %2$s</string>
+    <string name="time_yesterday">yesterday</string>
+    <string name="chart_stale_until">data until %1$s</string>
+    <string name="background_stability">Background stability</string>
+    <string name="battery_already_ok">The app is already running without battery restrictions</string>
+    <string name="battery_hint">To keep MQTT connections alive in the background, allow the app to run without battery restrictions</string>
     <string name="state_connected">connected</string>
     <string name="state_connecting">connecting…</string>
     <string name="state_error">connection error</string>

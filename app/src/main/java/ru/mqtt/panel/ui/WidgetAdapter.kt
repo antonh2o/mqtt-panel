@@ -94,15 +94,74 @@ class WidgetAdapter(
     var locked = false
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeFormat = SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault())
+
+    /** Данные старше этого порога считаются устаревшими: значение блекнет,
+     *  время последней передачи подсвечивается (жалоба владельца 07.12:
+     *  молчащие с вчерашнего дня датчики выглядели живыми) */
+    private val staleVisibleMs = 10 * 60_000L
+
+    /** Янтарный — цвет подсветки устаревшего времени (как «нет данных» у LED) */
+    private val staleColor = 0xFFF9A825.toInt()
+
+    /** Ссылка на список — тикер устаревания обновляет видимые карточки без ребинда */
+    private var recycler: RecyclerView? = null
+    private val staleTicker = android.os.Handler(android.os.Looper.getMainLooper())
+    private var staleRunnable: Runnable? = null
+
+    override fun onAttachedToRecyclerView(rv: RecyclerView) {
+        recycler = rv
+        val r = object : Runnable {
+            override fun run() {
+                refreshVisibleStaleness()
+                staleTicker.postDelayed(this, 30_000L)
+            }
+        }
+        staleRunnable = r
+        staleTicker.postDelayed(r, 30_000L)
+    }
+
+    override fun onDetachedFromRecyclerView(rv: RecyclerView) {
+        staleRunnable?.let { staleTicker.removeCallbacks(it) }
+        staleRunnable = null
+        recycler = null
+    }
+
+    /** Карточки на экране устаревают и сами (сообщений нет — рибайнда не будет):
+     *  раз в 30 с обновляем видимые держатели точечно, без notifyDataSetChanged */
+    private fun refreshVisibleStaleness() {
+        val rv = recycler ?: return
+        for (i in 0 until visible.size) {
+            val h = rv.findViewHolderForAdapterPosition(i) as? BaseHolder ?: continue
+            h.refreshStale(visible[i])
+        }
+    }
+
+    /** Показывающие данные виджеты блекнут при устаревании; органы управления
+     *  (свитч/кнопка/слайдер/LED) — нет: их состояние не привязано ко времени */
+    private fun isDataWidget(type: WidgetType): Boolean = when (type) {
+        WidgetType.VALUE,
+        WidgetType.TEXT,
+        WidgetType.CHART,
+        WidgetType.MULTI_CHART,
+        WidgetType.PROGRESS_V,
+        WidgetType.PROGRESS_H,
+        WidgetType.PROGRESS_C -> true
+        else -> false
+    }
     /** История значений для графиков: panelId → точки (время, значение) */
     private val chartHistory = HashMap<Long, MutableList<ChartView.TimePoint>>()
 
     /** История серий мультиграфиков («panelId:индексСерии» → точки) */
     private val chartMultiHistory = HashMap<String, MutableList<ChartView.TimePoint>>()
 
-    /** Время последнего обновления в строку: сегодня — только время, иначе с датой */
-    private fun formatTime(t: Long): String =
-        (if (Date().time - t < 24 * 3600_000L) timeFormat else dateTimeFormat).format(Date(t))
+    /** Время последнего обновления в строку: сегодня — только время,
+     *  вчера — «вчера 15:38:00», старше — с датой («06.12 15:38:00») */
+    private fun formatTime(context: android.content.Context, t: Long): String =
+        CardTimeFormat.format(
+            System.currentTimeMillis(), t,
+            timeFormat, dateTimeFormat,
+            context.getString(R.string.time_yesterday) + " "
+        )
 
     fun submit(list: List<Panel>) {
         items.clear()
@@ -513,6 +572,32 @@ class WidgetAdapter(
             repeatRunnable = null
         }
 
+        /** Тикер устаревания: обновить вид устаревания без полного ребинда */
+        fun refreshStale(panel: Panel) = applyStaleAppearance(panel)
+
+        /** Устаревшие данные видны сразу: значение блекнет (альфа), время
+         *  последней передачи — янтарным; текст времени тоже обновляем —
+         *  граница «вчера/сегодня» проходит без нового сообщения (полночь) */
+        private fun applyStaleAppearance(panel: Panel) {
+            val stale = isDataWidget(panel.type) && panel.lastTime > 0 &&
+                System.currentTimeMillis() - panel.lastTime > staleVisibleMs
+            tvValue?.alpha = if (stale) 0.45f else 1f
+            tvTime?.let {
+                if (panel.lastTime > 0 && (!locked && panel.showTime != false)) {
+                    it.text = formatTime(itemView.context, panel.lastTime)
+                }
+                if (stale) {
+                    it.setTextColor(staleColor)
+                } else {
+                    it.setTextColor(
+                        com.google.android.material.color.MaterialColors.getColor(
+                            itemView, android.R.attr.textColorSecondary
+                        )
+                    )
+                }
+            }
+        }
+
         fun bind(panel: Panel) {
             // карточка перебиндивается (RecyclerView) — старый повтор не должен жить
             stopRepeat()
@@ -529,7 +614,7 @@ class WidgetAdapter(
             if (tvTime != null) {
                 if (!locked && panel.showTime != false && panel.lastTime > 0) {
                     tvTime.visibility = View.VISIBLE
-                    tvTime.text = formatTime(panel.lastTime)
+                    tvTime.text = formatTime(itemView.context, panel.lastTime)
                 } else {
                     tvTime.visibility = View.GONE
                 }
@@ -555,6 +640,8 @@ class WidgetAdapter(
                 WidgetType.PROGRESS_C -> bindProgress(null, null, null, panel, circularProgress)
             }
 
+            // устаревшие данные видны сразу: значение блекнет, время янтарное
+            applyStaleAppearance(panel)
             // Долгое нажатие: в режиме перемещения — старт drag & drop,
             // иначе — контекстное меню панели (редактировать/удалить).
             // В режиме блокировки меню недоступно: раскладка защищена от правок

@@ -176,7 +176,10 @@ class MqttService : Service() {
         @Volatile var noData: Boolean = false,
         @Volatile var noDataSinceMs: Long = 0L,
         /** сколько минут тишины показано в уведомлении (обновление счётчика) */
-        @Volatile var noDataShownMin: Long = 0L
+        @Volatile var noDataShownMin: Long = 0L,
+        /** момент, когда сторож впервые увидел клиента неподключённым
+         *  (0 — клиент подключён или попытка ещё не начата) */
+        @Volatile var reconnectWatchStartMs: Long = 0L
     ) {
         fun buildTopicMap() {
             topicMap.clear()
@@ -327,9 +330,15 @@ class MqttService : Service() {
      * соединение НЕ рвётся — только дообновляются панели и подписки
      * (раньше смена дашборда переподключалась с нуля).
      */
-    private fun ensureConnected(conn: MqttConnection?, panelList: List<Panel>, force: Boolean = false) {
+    private fun ensureConnected(
+        conn: MqttConnection?,
+        panelList: List<Panel>,
+        force: Boolean = false,
+        /** сторож пересоздаёт клиента из фона — активный экран не его */
+        touchActiveId: Boolean = true
+    ) {
         if (conn == null) return
-        activeConnectionId = conn.id
+        if (touchActiveId) activeConnectionId = conn.id
         // после отказа авторизации не дёргаем брокера 5 минут (явное действие
         // пользователя — открытие дашборда/выключатель — пробует сразу: вдруг
         // креды уже исправлены)
@@ -366,6 +375,7 @@ class MqttService : Service() {
         val entry = entries[conn.id] ?: return
         disconnectClientOf(entry) // недоживший прошлый клиент — закрыть перед новым
         setState(entry, ConnectionState.CONNECTING)
+        entry.reconnectWatchStartMs = 0L // новая попытка — окно сторожа заново
 
         try {
             val uri = "${conn.getScheme()}://${conn.host}:${conn.port}"
@@ -407,6 +417,9 @@ class MqttService : Service() {
         options.isCleanSession = conn.cleanSession
         options.keepAliveInterval = conn.keepAlive.coerceIn(5, 3600)
         options.isAutomaticReconnect = true
+        // дефолт Paho — до 128 с между попытками: разрыв после сна устройства
+        // висит слишком долго, подключения выглядят «флапающими»
+        options.maxReconnectDelay = 30_000
         options.connectionTimeout = 30
         if (conn.username.isNotBlank()) {
             options.userName = conn.username
@@ -432,6 +445,7 @@ class MqttService : Service() {
         Log.i(TAG, "connectComplete ${entry.conn.name} reconnect=$reconnect")
         ImportLog.write(this, "CONNECTED ${entry.conn.name} $serverURI (reconnect=$reconnect), подписок=${entry.topicMap.size}")
         entry.connectedAtMs = System.currentTimeMillis()
+        entry.reconnectWatchStartMs = 0L
         // после (пере)подключения тишина считается заново — от момента соединения
         if (entry.noData) clearNoData(entry, "переподключение — тишина считается заново")
         publishStates()
@@ -681,6 +695,32 @@ class MqttService : Service() {
     private fun checkNoData() {
         val now = System.currentTimeMillis()
         for (entry in entries.values) {
+            // СТОРОЖ ЗАСТРЯВШЕГО РЕКОННЕКТА: Paho 1.2.x иногда перестаёт
+            // ретраить (поток reconnect умер, клиент вечно отключён). Если
+            // клиент не подключён дольше 5 минут — пересоздаём его целиком.
+            // Окно сбрасывается каждой новой попыткой подключения и каждым
+            // connectComplete; при отказе авторизации пересоздание бессмысленно.
+            val client = entry.client
+            if (client == null || client.isConnected) {
+                entry.reconnectWatchStartMs = 0L
+            } else {
+                val watch = entry.reconnectWatchStartMs
+                if (watch == 0L) {
+                    entry.reconnectWatchStartMs = now
+                } else if (now - watch > 5 * 60_000L) {
+                    entry.reconnectWatchStartMs = now
+                    val authUntil = authFailedUntil[entry.conn.id]
+                    if (authUntil == null || now >= authUntil) {
+                        ImportLog.write(this,
+                            "WATCHDOG ${entry.conn.name}: клиент не подключён >5 мин — пересоздаю")
+                        mqttWorker.submit {
+                            val fresh = entries[entry.conn.id] ?: return@submit
+                            ensureConnected(fresh.conn, fresh.panels.toList(), touchActiveId = false)
+                        }
+                    }
+                }
+            }
+
             val connected = entry.state == ConnectionState.CONNECTED &&
                 entry.client?.isConnected == true
             val stale = NoDataWatch.isStale(

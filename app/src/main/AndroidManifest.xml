@@ -11,6 +11,9 @@
          следующего открытия приложения. specialUse таким лимитом не ограничен. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- ⋮ «Стабильность фона»: системный диалог исключения из оптимизации
+         батареи — заморозки процесса рвут долгоживущие MQTT-соединения -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- config.json хранит пароли брокеров и API-ключ Народмона: в облачный
          автобэкап Android и при переносе на другое устройство они попадать

@@ -112,6 +112,11 @@
     <string name="log_saved_to">Журнал: %1$s</string>
     <string name="share_log">Отправить журнал</string>
     <string name="led_status">%1$s: %2$s</string>
+    <string name="time_yesterday">вчера</string>
+    <string name="chart_stale_until">данные до %1$s</string>
+    <string name="background_stability">Стабильность фона</string>
+    <string name="battery_already_ok">Приложение уже работает без ограничений батареи</string>
+    <string name="battery_hint">Чтобы MQTT-подключения не рвались в фоне, разрешите работу без ограничений батареи</string>
     <string name="state_connected">подключено</string>
     <string name="state_connecting">подключение…</string>
     <string name="state_error">ошибка связи</string>

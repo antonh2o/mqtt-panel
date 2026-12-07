@@ -8,4 +8,9 @@
     <uses-permission
         android:name="android.permission.REQUEST_INSTALL_PACKAGES"
         tools:node="remove" />
+    <!-- и диалог оптимизации батареи тоже убираем: пункт меню «Стабильность
+         фона» в store-сборке не нужен, разрешение не должно быть в APK -->
+    <uses-permission
+        android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
+        tools:node="remove" />
 </manifest>

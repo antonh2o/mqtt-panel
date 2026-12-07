@@ -210,6 +210,7 @@ class MainActivity : AppCompatActivity() {
             }
             R.id.action_ya_settings -> { yandexSettings(); return true }
             R.id.action_send_log -> { shareLog(); return true }
+            R.id.action_battery -> { requestIgnoreBatteryOptimizations(); return true }
             R.id.action_mqtt_share -> {
                 if (!BuildConfig.STORE_BUILD) showMqttShareSettings()
                 return true
@@ -222,6 +223,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var currentMenu: android.view.Menu? = null
+
+    /**
+     * «Стабильность фона» (жалоба владельца 07.12: при долгом висении в памяти
+     * подключения флапают): Vivo/HyperOS/Doze замораживают фоновые процессы —
+     * TCP рвётся, после разморозки Paho цикл разрывов. Системный диалог
+     * исключения из оптимизации батареи заметно снижает число разрывов.
+     */
+    private fun requestIgnoreBatteryOptimizations() {
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        val pkg = packageName
+        if (pm.isIgnoringBatteryOptimizations(pkg)) {
+            Toast.makeText(this, R.string.battery_already_ok, Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, R.string.battery_hint, Toast.LENGTH_LONG).show()
+        try {
+            startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:$pkg")
+                )
+            )
+        } catch (e: Exception) {
+            // экзотические прошивки без диалога — открываем общий список
+            try {
+                startActivity(android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     /** Активная тема — яркая иконка, остальные приглушены */
     private fun updateThemeIcons(menu: android.view.Menu) {
