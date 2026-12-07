@@ -41,7 +41,7 @@ class AppRepository(private val context: Context) {
         // 0.2.91 включал предупреждение по умолчанию: у подключений, где порог
         // так и остался дефолтным, снимаем его — теперь предупреждение
         // включается галкой. Нестандартные пороги пользователя не трогаем.
-        val migrated = migrateDefaultStaleWarn(config)
+        val migrated = migrateStripDetectedPrefix(migrateDefaultStaleWarn(config))
         cache = migrated
         if (fromMain == null) {
             Log.w(TAG, "config.json повреждён/отсутствует — восстановлен из $BACKUP_NAME")
@@ -84,6 +84,35 @@ class AppRepository(private val context: Context) {
         save(migrated)
         return migrated
     }
+
+    /**
+     * Разовая миграция 0.2.93 → 0.2.94: автодетект писал в topicPrefix общий
+     * префикс тем уже существующих панелей, и сканер после этого видел только
+     * ветку `<префикс>/#` вместо всего брокера. Значение считается
+     * автодетектнутым, если совпадает с вычисленным общим префиксом тем
+     * панелей этого подключения (чистый общий префикс ≥2 уровней, например
+     * «tele/tasmota_ble»); вписанный вручную или импортированный префикс
+     * пользователь получит обратно, если впишет его в настройках.
+     */
+    private fun migrateStripDetectedPrefix(config: AppConfig): AppConfig {
+        val prefs = context.getSharedPreferences("config_migrations", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("topic_prefix_autodetect_off", false)) return config
+        prefs.edit().putBoolean("topic_prefix_autodetect_off", true).apply()
+        val fixed = config.connections.map { c ->
+            val detected = detectedTopicPrefix(config.panels, c.id)
+            if (!c.narodmon && c.topicPrefix.isNotBlank() && c.topicPrefix == detected) {
+                Log.i(TAG, "Миграция: убран автодетектнутый префикс «${c.topicPrefix}» (сканер снова видит весь брокер)")
+                c.copy(topicPrefix = "")
+            } else c
+        }
+        val migrated = AppConfig(fixed, config.panels)
+        if (migrated != config) save(migrated)
+        return migrated
+    }
+
+    /** Общий префикс тем панелей подключения («tele/tasmota_ble») —null, если ≥2 уровней не набегает */
+    private fun detectedTopicPrefix(panels: List<Panel>, connectionId: Long): String? =
+        detectedTopicPrefixOf(panels, connectionId)
 
     /** null — если файл отсутствует, битый или содержит JSON без массивов */
     private fun parse(file: java.io.File): AppConfig? {
@@ -204,33 +233,15 @@ class AppRepository(private val context: Context) {
                 demo = it.demo,
             )
         }
-        // Автодетект префикса тем устройства для СТАРЫХ конфигов: если у
-        // подключения префикс не задан, берём самый длинный общий префикс
-        // тем его панелей, оканчивающийся на «/» (antonh2o/tuwa3/...). У
-        // Народмона темы — числовые id, там общий префикс не находится.
-        val detectedPrefix = HashMap<Long, String>()
-        fixedConnections.forEach { c ->
-            if (!c.narodmon && c.topicPrefix.isBlank()) {
-                // пустые темы (кнопки/текст без адреса) в расчёт не идут:
-                // одна такая тема обнуляет общий префикс
-                val topics = fixedPanels.filter { it.connectionId == c.id }
-                    .map { it.topicSubscribe }
-                    .filter { it.isNotBlank() }
-                if (topics.size >= 2) {
-                    var common = topics.first()
-                    topics.drop(1).forEach { tp ->
-                        while (!tp.startsWith(common)) common = common.dropLast(1)
-                    }
-                    common = common.substringBeforeLast('/', "")
-                    if (common.contains('/')) detectedPrefix[c.id] = common
-                }
-            }
-        }
-        val fixedConnectionsPfx = fixedConnections.map {
-            val det = detectedPrefix[it.id]
-            if (det != null) it.copy(topicPrefix = det) else it
-        }
-        return AppConfig(fixedConnectionsPfx, fixedPanels)
+        // Автодетект префикса тем УДАЛЁН (0.2.94): он вычислял общий префикс
+        // тем уже существующих панелей и подставлял его в topicPrefix, а
+        // сканер подписывается «<префикс>/#» — после первого же запуска с
+        // панелями сканер видел только то, что и так известно, и больше
+        // НЕ НАХОДИЛ остальные ветки брокера («не видно tasmota/»).
+        // Префикс снова имеет смысл только если пользователь вписал его сам
+        // в настройках подключения; автодетектнутые значения счищает
+        // миграция migrateStripDetectedPrefix.
+        return AppConfig(fixedConnections, fixedPanels)
     }
 
     suspend fun getConnections(): List<MqttConnection> = withContext(Dispatchers.IO) {
@@ -407,4 +418,22 @@ class AppRepository(private val context: Context) {
             false
         }
     }
+}
+
+/**
+ * Общий префикс тем панелей подключения, «tele/tasmota_ble» — чистая функция
+ * (миграция 0.2.94: по ней опознаются автодетектнутые topicPrefix).
+ * null — панелей меньше двух, темы пустые или общий префикс короче 2 уровней.
+ */
+internal fun detectedTopicPrefixOf(panels: List<Panel>, connectionId: Long): String? {
+    val topics = panels.filter { it.connectionId == connectionId }
+        .map { it.topicSubscribe }
+        .filter { it.isNotBlank() }
+    if (topics.size < 2) return null
+    var common = topics.first()
+    topics.drop(1).forEach { tp ->
+        while (!tp.startsWith(common)) common = common.dropLast(1)
+    }
+    common = common.substringBeforeLast('/', "")
+    return common.takeIf { it.contains('/') }
 }

@@ -579,6 +579,12 @@ class DashboardActivity : AppCompatActivity() {
             /** key -> чекбокс: добавляем только новые строки, иначе прокрутка
              *  улетала бы наверх каждую секунду и терялся отметок пользователя */
             val boxes = HashMap<String, android.widget.CheckBox>()
+            /** key -> последняя известная строка. Лист может ВРЕМЕННО выпасть
+             *  из rows (payload топика сменил форму JSON, топик замолчал), а
+             *  чекбокс остаётся на экране с отметкой — создание виджетов
+             *  резолвит выбор отсюда, иначе «Отметьте хотя бы один топик»
+             *  выпадало при отмеченной строке (0.2.93) */
+            val known = HashMap<String, ScanRow>()
 
             // Высота списка ограничена: без этого диалог растягивается на все
             // найденные датчики, и кнопки «Создать виджеты»/«Отмена» уходят за экран
@@ -645,6 +651,7 @@ class DashboardActivity : AppCompatActivity() {
 
             fun rebuild() {
                 rows = buildRows()
+                rows.forEach { known[it.key] = it }
                 rows.filter { !boxes.containsKey(it.key) }.forEach { row ->
                     val cb = android.widget.CheckBox(this@DashboardActivity).apply {
                         text = rowText(row)
@@ -682,7 +689,10 @@ class DashboardActivity : AppCompatActivity() {
                 stopMqttScan()
             }
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
-                val chosen = rows.filter { selected.contains(it.key) }
+                // по отметкам пользователя, а не по пересечению с текущим rows:
+                // отмеченный лист мог временно выпасть из списка (форма payload
+                // сменилась) — виджет создаём по последним известным данным
+                val chosen = selected.mapNotNull { known[it] }
                 if (chosen.isEmpty()) {
                     Toast.makeText(this@DashboardActivity, R.string.scan_none_picked, Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
